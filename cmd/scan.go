@@ -92,7 +92,9 @@ const (
 // scanInputs are the parsed flags and variables of `pergent scan`.
 type scanInputs struct {
 	repoPath, sourceURL, head, priorPath, skillDir string
-	maxTurns, subTurns                             int
+	// categories is the scan scope in key order, nil for a full scan.
+	categories         []string
+	maxTurns, subTurns int
 	// contextLimit and outputLimit are in tokens, 0 for the model's own.
 	contextLimit, outputLimit int
 	timeout                   time.Duration
@@ -115,13 +117,14 @@ func scanMain(args []string) {
 // target is only set with its token.
 func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 	var in scanInputs
-	var resultPath, resultURL string
+	var resultPath, resultURL, cats string
 	flags := flag.NewFlagSet("pergent scan", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&in.repoPath, "repo-path", "", "With --source-url, an empty folder pergent fills; without it, the top of a clone (required)")
 	flags.StringVar(&in.sourceURL, "source-url", getenv("PERGENT_SCAN_SOURCE_URL"), "Download the source .tar.gz from here, with PERGENT_RESULT_TOKEN as the bearer token")
 	flags.StringVar(&in.head, "head", "", "The commit SHA of the source; required with --source-url, else the clone's HEAD must equal it")
 	flags.StringVar(&in.priorPath, "prior", getenv("PERGENT_SCAN_PRIOR"), "The prior scan's state and the dismissed findings, a JSON file outside --repo-path")
+	flags.StringVar(&cats, "categories", getenv("PERGENT_SCAN_CATEGORIES"), "Scan only these categories, a comma list such as injection,obvious; empty scans all ($PERGENT_SCAN_CATEGORIES)")
 	flags.StringVar(&in.skillDir, "skill", defaultScanSkill, "The skill folder, with its pergent-scan.yaml, outside --repo-path")
 	flags.IntVar(&in.maxTurns, "max-turns", 0, "The main agent's step limit, 5 to 1000 (default: the manifest's)")
 	flags.IntVar(&in.subTurns, "max-subagent-turns", 0, "Each sub-agent's step limit, 5 to 300 (default: the manifest's)")
@@ -179,6 +182,9 @@ func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 		in.budget = n
 	}
 	var err error
+	if in.categories, err = scan.ParseCategories(cats); err != nil {
+		return usage("%v", err)
+	}
 	if in.contextLimit, err = config.ResolveLimit(in.contextLimit, "PERGENT_CONTEXT_LIMIT", "context-limit", getenv); err != nil {
 		return usage("%v", err)
 	}
@@ -202,6 +208,8 @@ type scanner struct {
 	// commit and manifest fill the envelope of a scan that ends early.
 	commit   string
 	manifest scan.Manifest
+	// continueIgnored is "" or why the prior's continue key was not used.
+	continueIgnored string
 
 	deliverCtx   context.Context
 	stopDelivery context.CancelFunc
@@ -308,6 +316,7 @@ func (s *scanner) end(in scan.EndInput) bool {
 		return false
 	}
 	in.Commit, in.Manifest = s.commit, s.manifest
+	in.Categories, in.ContinueIgnored = s.in.categories, s.continueIgnored
 	in.Usage = scan.UsageFrom(nil, "", runner.Usage{})
 	body, env := scan.Build(in)
 	s.logger.Printf("scan: %s: %s", env.Status, env.Reason)
@@ -395,7 +404,10 @@ func (s *scanner) scan(ctx context.Context) int {
 	if err := os.Mkdir(outDir, 0o700); err != nil {
 		return s.setupFailed(causeWork, err.Error())
 	}
-	priorRun := s.writePrior(m, filepath.Join(work, "prior"))
+	if len(in.categories) > 0 {
+		s.logger.Printf("scan: scoped run of %d categories: %s", len(in.categories), strings.Join(in.categories, ","))
+	}
+	pr := s.writePrior(m, filepath.Join(work, "prior"))
 	dataDir, err := runner.NewDataDir()
 	if err != nil {
 		return s.setupFailed(causeWork, err.Error())
@@ -419,7 +431,8 @@ func (s *scanner) scan(ctx context.Context) int {
 		SkillName:  m.Name,
 		ConfigPath: cfgPath,
 		Message: m.TaskLine(scan.TaskValues{Skill: in.skillDir, Target: root, Commit: s.commit,
-			Output: outDir, Prior: priorRun}),
+			Output: outDir, Prior: pr.Run,
+			Categories: in.categories, ChangedFiles: pr.ChangedFiles}),
 		RepoPath: root,
 		// The download counts against --timeout.
 		Timeout:    max(in.timeout-time.Since(start), time.Second),
@@ -443,6 +456,7 @@ func (s *scanner) scan(ctx context.Context) int {
 		State:         scan.ReadState(m, outDir),
 		Usage:         scan.UsageFrom(stats, source, stream),
 		Manifest:      m,
+		Categories:    in.categories, ContinueIgnored: s.continueIgnored,
 	})
 	s.logger.Printf("scan: %s: %s; usage from %s, %d results", env.Status, env.Reason, env.Usage.Source, len(env.SARIF.Runs[0].Results))
 	if !s.send(body) {
@@ -662,24 +676,35 @@ func checkSkill(dir string) error {
 }
 
 // writePrior reads --prior and writes the folder the skill reads. Any
-// failure is a warning: the scan runs with no prior. It returns the folder,
-// or "".
-func (s *scanner) writePrior(m scan.Manifest, dir string) string {
+// failure is a warning: the scan runs with no prior. It returns the run
+// folder and the changed-files path, each "" when there is none.
+func (s *scanner) writePrior(m scan.Manifest, dir string) scan.PriorRun {
 	if s.in.priorPath == "" {
-		return ""
+		return scan.PriorRun{}
 	}
 	p, err := scan.ReadPrior(s.in.priorPath)
 	if err != nil {
 		s.logger.Printf("warning: prior: %s; the scan runs with no prior", redact.String(err.Error()))
-		return ""
+		return scan.PriorRun{}
 	}
 	pr, err := scan.WritePrior(p, m, s.in.skillDir, dir)
 	if err != nil {
 		os.RemoveAll(dir)
 		s.logger.Printf("warning: prior: writing it: %s; the scan runs with no prior", redact.String(err.Error()))
-		return ""
+		return scan.PriorRun{}
 	}
-	return pr.Run
+	s.continueIgnored = pr.ContinueIgnored
+	if pr.ContinueIgnored != "" {
+		s.logger.Printf("scan: continue ignored: %s", pr.ContinueIgnored)
+	}
+	if pr.ChangedFiles != "" {
+		n := 0
+		if data, err := os.ReadFile(pr.ChangedFiles); err == nil {
+			n = strings.Count(string(data), "\n")
+		}
+		s.logger.Printf("scan: continue: unchanged covered units may be skipped (%d changed files)", n)
+	}
+	return pr
 }
 
 // statsReply is the answer of one stats read.
