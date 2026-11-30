@@ -673,13 +673,13 @@ func (s *scanner) writePrior(m scan.Manifest, dir string) string {
 		s.logger.Printf("warning: prior: %s; the scan runs with no prior", redact.String(err.Error()))
 		return ""
 	}
-	run, err := scan.WritePrior(p, m, s.in.skillDir, dir)
+	pr, err := scan.WritePrior(p, m, s.in.skillDir, dir)
 	if err != nil {
 		os.RemoveAll(dir)
 		s.logger.Printf("warning: prior: writing it: %s; the scan runs with no prior", redact.String(err.Error()))
 		return ""
 	}
-	return run
+	return pr.Run
 }
 
 // statsReply is the answer of one stats read.
