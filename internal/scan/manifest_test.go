@@ -237,6 +237,29 @@ func TestTaskLine(t *testing.T) {
 	if got := m.TaskLine(v); !strings.Contains(got, "Target {output}.") {
 		t.Fatalf("value was replaced twice: %q", got)
 	}
+
+	base := "Skill /s. Target /t. Commit abc. Output /o. Prior /p."
+	v = TaskValues{Skill: "/s", Target: "/t", Commit: "abc", Output: "/o", Prior: "/p"}
+	cats := []string{"obvious"}
+	skipPath := "/w/prior/changed-files.txt"
+	v.Categories = cats
+	if got, want := m.TaskLine(v), base+" "+ScopeLine(cats); got != want {
+		t.Fatalf("scope: got %q want %q", got, want)
+	}
+	v.Categories = nil
+	v.ChangedFiles = skipPath
+	if got, want := m.TaskLine(v), base+" "+SkipLine(skipPath); got != want {
+		t.Fatalf("skip: got %q want %q", got, want)
+	}
+	v.Categories = cats
+	if got, want := m.TaskLine(v), base+" "+ScopeLine(cats)+" "+SkipLine(skipPath); got != want {
+		t.Fatalf("both: got %q want %q", got, want)
+	}
+	v.Categories = nil
+	v.ChangedFiles = "/w/{output}/changed-files.txt"
+	if got := m.TaskLine(v); !strings.Contains(got, "/w/{output}/changed-files.txt") {
+		t.Fatalf("placeholder in the path was filled: %q", got)
+	}
 }
 
 // TestManifestCommitMatchesDockerfile keeps the image's pinned skill commit
