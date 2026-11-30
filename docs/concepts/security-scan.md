@@ -7,7 +7,7 @@ What a scan does, in order:
 1. Gets the source: it downloads it from pergent.sh, or uses a local clone.
 2. Checks the skill: its `pergent-scan.yaml`, its entry file (the agent prompt) and, for a `cloudflare-findings` skill, its `report-schema.json`.
 3. Deletes every instruction file (`AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, the root's too), every symlink that leaves the folder or points to a denied file, and every file the read rules deny (`*.env`, `*.pem`, `*.key`, `*.tfvars`). The model reads the whole tree, so a nested `AGENTS.md` would be an injection path.
-4. Writes the prior run (the last complete scan's state and the dismissed findings) for the skill to read.
+4. Writes the prior run for the skill to read: the state of the scan it builds on (the last complete scan for a Fresh scan, the chosen scan for a Continue scan) and the dismissed findings. See [The prior file](#the-prior-file).
 5. Runs opencode **once**, with no retry: a retry would start a 3-hour audit again.
 6. Converts the skill's output files to SARIF, decides the status and delivers the envelope.
 
@@ -30,7 +30,8 @@ stdout carries only the envelope, and only with `--result -`. All logs go to std
 | `--source-url` / `$PERGENT_SCAN_SOURCE_URL` | pergent.sh's `/security-scans/{id}/source`. Needs `--head` and `PERGENT_RESULT_TOKEN`. |
 | `--head` | A full lowercase commit SHA. Required with `--source-url`. Without it, the clone's `HEAD` must equal it when it is set, and pergent reads `HEAD` when it is not. Either way it is the envelope's `commit`. |
 | `--skill` | The skill folder. Default `/opt/pergent/security-skills/security-audit`. Trusted, must be outside `--repo-path`. |
-| `--prior` / `$PERGENT_SCAN_PRIOR` | Optional JSON file, trusted, outside `--repo-path`, at most 800 KiB. pergent follows its links first (a Kubernetes Secret item is a link, `prior.json -> ..data/prior.json`): the real path must be outside `--repo-path` and a regular file. A file that can't be read or is malformed is a warning: the scan runs with no prior. |
+| `--prior` / `$PERGENT_SCAN_PRIOR` | Optional JSON file, trusted, outside `--repo-path`, at most 800 KiB. pergent follows its links first (a Kubernetes Secret item is a link, `prior.json -> ..data/prior.json`): the real path must be outside `--repo-path` and a regular file. A file that can't be read or is malformed is a warning: the scan runs with no prior. See [The prior file](#the-prior-file) for its shape and the `continue` key. |
+| `--categories` / `$PERGENT_SCAN_CATEGORIES` | Optional. A comma list of category keys (see [Categories](#categories)). Empty or not set is a full scan. An unknown key, `other`, a key in another case, a duplicate or an empty item is a usage error. A flag that is set wins over the variable. |
 | `--context-limit` / `$PERGENT_CONTEXT_LIMIT` | Optional. The model's context window in tokens, for a model opencode has no limits for. Empty or 0 means not set. Set both limits, or neither: when only one is set, pergent writes the other as 0, and opencode then ignores its own value for it. A negative value or text is a usage error. A flag that is not 0 wins over the variable. |
 | `--output-limit` / `$PERGENT_OUTPUT_LIMIT` | Optional. The most tokens one reply may use, thinking included. Same rules as `--context-limit`. |
 | `--max-turns` | The main agent's step limit, 5 to 1000. Default: the manifest's `steps.main`. |
@@ -86,6 +87,66 @@ The archive is treated as hostile. The limits are 200,000 files, 2 GiB unpacked 
 | `a file could not be written` | The disk is full, or another write to the folder failed. |
 | `a .git path` | A path part, or a part of a link target, is `.git` in any case. The cleanup of instruction files skips `.git` folders, ripgrep would follow the ignore rules of a top `.git`, and git would run with its config. |
 
+## Categories
+
+A scan can cover only some attack classes. `--categories` takes these keys. The table lists them in key order, with what a scoped run audits.
+
+| Key | The scoped run audits |
+|---|---|
+| `injection` | `ATTACK-CLASSES.md#Injection` |
+| `access-control` | `ATTACK-CLASSES.md#Access control` |
+| `resource-file` | `ATTACK-CLASSES.md#Resource and file handling` |
+| `crypto-secrets` | `ATTACK-CLASSES.md#Cryptography and secrets` |
+| `business-logic` | `ATTACK-CLASSES.md#Business logic` |
+| `feature-abuse` | `ATTACK-CLASSES.md#Feature abuse and data leakage` |
+| `chained` | `ATTACK-CLASSES.md#Chained vulnerabilities and trust boundaries` |
+| `obvious` | `ATTACK-CLASSES.md#Obvious things` |
+| `web-auth` | every `WEB-PROTOCOL-AND-AUTH.md` block |
+| `client-side` | every `CLIENT-SIDE.md` block |
+| `cloud-deployment` | every `CLOUD-AND-DEPLOYMENT.md` block |
+| `supply-chain` | every `SUPPLY-CHAIN-AND-RELEASE.md` block |
+| `ai-llm` | every `AI-AND-LLM.md` block |
+| `data-isolation` | every `DATA-ISOLATION-AND-LIFECYCLE.md` block |
+| `protocols-rpc` | every `PROTOCOLS-RPC-AND-MESSAGING.md` block |
+| `resource-exhaustion` | every `RESOURCE-EXHAUSTION-AND-AVAILABILITY.md` block |
+| `memory-safety` | every `MEMORY-SAFETY-AND-BINARY.md` block |
+| `desktop-mobile` | every `DESKTOP-MOBILE-AND-LOCAL-IPC.md` block |
+
+- A scoped run seeds ledger units only for these blocks and records every other unit as `out_of_scope`, never as `covered`.
+- `coverage.planned` then counts the in-scope units only.
+- The keys are a contract with pergent.sh: the same 18, in the same order. `other` is not a key.
+
+## The prior file
+
+`--prior` is one JSON file:
+
+```json
+{
+  "state": { "findings.json": "...", "coverage-ledger.json": "..." },
+  "dismissed": [],
+  "continue": { "skill_commit": "<40 hex>", "changed_files": ["cmd/main.go"] }
+}
+```
+
+`continue` is optional. `null` is the same as no key. Any other key inside `continue` is a decode error: pergent drops the whole prior with a warning. `changed_files` that is `null` or missing means unknown. `[]` means nothing changed.
+
+| Case | What pergent writes | Skip line in the task | `continue_ignored` |
+|---|---|---|---|
+| No `continue` key | The state files and the dismissals, as for a Fresh scan. | No | `""` |
+| Same skill commit, `changed_files` is a list | The state files, the dismissals and `changed-files.txt`. | Yes | `""` |
+| Same skill commit, `changed_files` is `null` | The state files and the dismissals. No `changed-files.txt`. | No | `""` |
+| The skill commit is not the manifest's commit | The findings and the dismissals. No `coverage-ledger.json`, no `changed-files.txt`. | No | `the skill changed` |
+
+The skill commit is the same only when it is byte for byte the manifest's `commit`. An empty or missing `skill_commit` is not the same.
+
+The skip line tells the skill to keep a prior covered unit when none of its prior `reviewed_paths` is in `changed-files.txt`. It then marks the unit `prior_covered_same_source`. A carried unit keeps only its source-method checks, because a `local` check needs an artifact that the new run owns. A prior covered unit with no source check is current work.
+
+`changed-files.txt` is in the prior folder, beside `run-1`. Each path is on its own line, ends with `\n`, in the given order. The file mode is 0600.
+
+A changed path is valid when it is not empty, has no leading `/`, has no `..` part (split on `/`), and has no `\`, NUL, CR or LF. One invalid path makes the whole list unknown. pergent writes a log line with the index of the path, never the path, and the scan goes on: it is never an error.
+
+A scan of an image older than v0.15.0 refuses the `continue` key. So pergent.sh leaves it out of a Fresh prior.
+
 ## The envelope
 
 ```json
@@ -99,6 +160,8 @@ The archive is treated as hostile. The limits are 200,000 files, 2 GiB unpacked 
              "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0 },
              "models": [ { "provider": "anthropic", "model": "m", "steps": 840, "tokens": { "...": "the same 5 keys" } } ] },
   "coverage": { "done": 48, "planned": 48 },
+  "categories": [],
+  "continue_ignored": "",
   "state": { "findings.json": "...", "coverage-ledger.json": "..." },
   "sarif": { "$schema": "...", "version": "2.1.0", "runs": [ { "tool": { "driver": { "name": "security-audit", "version": "<the skill's pinned commit>" } }, "results": [] } ] }
 }
@@ -111,6 +174,8 @@ The archive is treated as hostile. The limits are 200,000 files, 2 GiB unpacked 
 | `status`, `reason` | See [Status](#status). `reason` is `""` for `complete`, else one or more fixed texts joined by `; `. |
 | `usage` | See [Usage and the token budget](#usage-and-the-token-budget). |
 | `coverage` | From `coverage-ledger.json`: `planned` counts the units that are not `not_applicable` or `out_of_scope`, `done` the units that are `covered` or `candidate`. Both 0 when the ledger is missing or bad. A scan stopped early still reports it. |
+| `categories` | The category keys the run used, in key order. `[]` for a full scan. On every envelope, also a `failed` one. |
+| `continue_ignored` | `the skill changed` when the prior's `continue` key was not used, else `""`. On every envelope. |
 | `state` | Each `state` file of the manifest found in the output folder: a regular file (a link is left out), valid UTF-8, at most 512 KiB, and at most 512 KiB together (later files in manifest order are left out first). pergent.sh passes it back in the next prior. |
 | `sarif` | Always one valid run, also for `failed`. At most 8 MiB and 5000 results: past either, results are cut from the lowest severity and `status` becomes `partial`. |
 
