@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -67,7 +69,7 @@ func scanEnv(t *testing.T, extra map[string]string) {
 		"XDG_DATA_HOME":        t.TempDir(),
 		"PERGENT_TOKEN_BUDGET": "", "PERGENT_SCAN_KEEP_PROXY": "", "PERGENT_RESULT_TOKEN": "",
 		"PERGENT_SCAN_SOURCE_URL": "", "PERGENT_SCAN_PRIOR": "", "PERGENT_OPENCODE_ENV": "",
-		"PERGENT_CONTEXT_LIMIT": "", "PERGENT_OUTPUT_LIMIT": "",
+		"PERGENT_CONTEXT_LIMIT": "", "PERGENT_OUTPUT_LIMIT": "", "PERGENT_SCAN_CATEGORIES": "",
 	}
 	for k, v := range extra {
 		env[k] = v
@@ -871,6 +873,10 @@ func TestScanUsageErrors(t *testing.T) {
 		{"output limit negative", []string{"--repo-path", repo, "--output-limit", "-1"}, nil},
 		{"context limit text", []string{"--repo-path", repo}, map[string]string{"PERGENT_CONTEXT_LIMIT": "lots"}},
 		{"output limit text", []string{"--repo-path", repo}, map[string]string{"PERGENT_OUTPUT_LIMIT": "64k"}},
+		{"unknown category", []string{"--repo-path", repo, "--categories", "sql"}, nil},
+		{"category other", []string{"--repo-path", repo, "--categories", "other"}, nil},
+		{"duplicate category", []string{"--repo-path", repo, "--categories", "obvious,obvious"}, nil},
+		{"category in upper case", []string{"--repo-path", repo}, map[string]string{"PERGENT_SCAN_CATEGORIES": "Obvious"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -888,6 +894,9 @@ func TestScanUsageErrors(t *testing.T) {
 			env := readEnvelope(t, out)
 			if env.Status != "failed" || env.Reason != "the scan could not start: the inputs are not valid" {
 				t.Errorf("status %q reason %q", env.Status, env.Reason)
+			}
+			if got := rawCategories(t, out); got != "[]" {
+				t.Errorf("categories %s, want []", got)
 			}
 		})
 	}
@@ -988,3 +997,186 @@ func TestScanCheckSkill(t *testing.T) {
 		})
 	}
 }
+
+// rawCategories returns the raw JSON of the envelope's categories key.
+func rawCategories(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	v, ok := raw["categories"]
+	if !ok {
+		t.Fatalf("no categories key in %s", data)
+	}
+	return string(v)
+}
+
+// sarifSkill is a skill folder whose manifest output format is sarif.
+func sarifSkill(t *testing.T) string {
+	t.Helper()
+	dir := scanSkillDir(t)
+	path := filepath.Join(dir, scan.ManifestFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := strings.Replace(string(data), "format: cloudflare-findings", "format: sarif", 1)
+	if out == string(data) {
+		t.Fatal("manifest has no cloudflare-findings format")
+	}
+	if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestScanCategories(t *testing.T) {
+	scanEnv(t, nil)
+	repo, _ := scanClone(t, nil)
+	skill := scanSkillDir(t)
+	noManifest := t.TempDir()
+	cases := []struct {
+		name      string
+		args      []string
+		env       map[string]string
+		wantScope string
+		wantCats  string
+		wantExit  int
+		skill     string
+		wantCause string
+	}{
+		{"full", nil, nil, "", `[]`, 0, "", ""},
+		{"flag", []string{"--categories", "obvious,injection"}, nil, scan.ScopeLine([]string{"injection", "obvious"}), `["injection","obvious"]`, 0, "", ""},
+		{"env", nil, map[string]string{"PERGENT_SCAN_CATEGORIES": "web-auth"}, scan.ScopeLine([]string{"web-auth"}), `["web-auth"]`, 0, "", ""},
+		{"empty flag beats env", []string{"--categories="}, map[string]string{"PERGENT_SCAN_CATEGORIES": "obvious"}, "", `[]`, 0, "", ""},
+		{"setup failure", []string{"--categories", "obvious", "--skill", noManifest}, nil, "", `["obvious"]`, 3, "", ""},
+		{"custom skill output format", []string{"--categories", "obvious"}, nil, "", `["obvious"]`, 3, sarifSkill(t), "categories need the security-audit skill"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			scanEnv(t, c.env)
+			out := resultFile(t)
+			var message string
+			f := &fakeScan{files: allFixtures, check: func(o runner.Options) { message = o.Message }}
+			st := newScanTest()
+			sk := skill
+			if c.skill != "" {
+				sk = c.skill
+			}
+			args := append([]string{"--repo-path", repo, "--skill", sk, "--result", out}, c.args...)
+			if code := runScan(context.Background(), args, st.deps(f.run(t), fixedStats(1))); code != c.wantExit {
+				t.Fatalf("exit %d, want %d; stderr:\n%s", code, c.wantExit, st.stderr.String())
+			}
+			if c.wantCause != "" {
+				if env := readEnvelope(t, out); env.Status != "failed" || env.Reason != "the scan could not start: "+c.wantCause {
+					t.Errorf("status %q reason %q", env.Status, env.Reason)
+				}
+			}
+			if got := rawCategories(t, out); got != c.wantCats {
+				t.Errorf("categories %s, want %s", got, c.wantCats)
+			}
+			if c.wantExit != 0 {
+				return
+			}
+			if c.wantScope == "" {
+				if strings.Contains(message, "Scoped run") {
+					t.Errorf("a full scan has a scope line: %q", message)
+				}
+			} else if !strings.Contains(message, c.wantScope) {
+				t.Errorf("message has no %q: %q", c.wantScope, message)
+			}
+		})
+	}
+}
+
+func TestScanContinue(t *testing.T) {
+	scanEnv(t, nil)
+	repo, _ := scanClone(t, nil)
+	skill := scanSkillDir(t)
+	m, err := scan.LoadManifest(skill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := m.Commit
+	priorDir := t.TempDir()
+	cases := []struct {
+		name, cont  string
+		wantLedger  bool
+		wantFile    *string
+		wantIgnored string
+	}{
+		{"fresh", "", true, nil, ""},
+		{"same skill, list", `{"skill_commit":"` + pinned + `","changed_files":["src/a.go","b.go"]}`, true, ptr("src/a.go\nb.go\n"), ""},
+		{"same skill, nothing changed", `{"skill_commit":"` + pinned + `","changed_files":[]}`, true, ptr(""), ""},
+		{"same skill, unknown", `{"skill_commit":"` + pinned + `","changed_files":null}`, true, nil, ""},
+		{"same skill, bad path", `{"skill_commit":"` + pinned + `","changed_files":["../x"]}`, true, nil, ""},
+		{"skill changed", `{"skill_commit":"0000000000000000000000000000000000000000","changed_files":["a.go"]}`, false, nil, "the skill changed"},
+	}
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := `{"state":{"findings.json":"[]","coverage-ledger.json":"[]"},"dismissed":[]`
+			if c.cont != "" {
+				body += `,"continue":` + c.cont
+			}
+			body += "}"
+			name := fmt.Sprintf("prior-%d.json", i)
+			writeFile(t, priorDir, name, body)
+			var cf, priorRun string
+			var haveFile, haveLedger, haveSkip, haveFindings bool
+			var fileData string
+			f := &fakeScan{files: allFixtures, check: func(o runner.Options) {
+				m := regexp.MustCompile(`Prior run: (.+?)\. Do not`).FindStringSubmatch(o.Message)
+				if m == nil {
+					t.Errorf("no prior in %q", o.Message)
+					return
+				}
+				priorRun = m[1]
+				cf = filepath.Join(filepath.Dir(priorRun), scan.ChangedFilesName)
+				data, err := os.ReadFile(cf)
+				haveFile, fileData = err == nil, string(data)
+				_, err = os.Stat(filepath.Join(priorRun, "coverage-ledger.json"))
+				haveLedger = err == nil
+				_, err = os.Stat(filepath.Join(priorRun, "findings.json"))
+				haveFindings = err == nil
+				haveSkip = strings.Contains(o.Message, scan.SkipLine(cf))
+			}}
+			out := resultFile(t)
+			st := newScanTest()
+			code := runScan(context.Background(), []string{"--repo-path", repo, "--skill", skill, "--result", out, "--prior", filepath.Join(priorDir, name)},
+				st.deps(f.run(t), fixedStats(1)))
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr:\n%s", code, st.stderr.String())
+			}
+			if !haveFindings {
+				t.Error("findings.json is not in the prior run")
+			}
+			if haveLedger != c.wantLedger {
+				t.Errorf("ledger in the prior run: %v, want %v", haveLedger, c.wantLedger)
+			}
+			if haveFile != (c.wantFile != nil) || haveSkip != (c.wantFile != nil) {
+				t.Errorf("changed-files file %v, skip line %v, want both %v", haveFile, haveSkip, c.wantFile != nil)
+			}
+			if c.wantFile != nil && fileData != *c.wantFile {
+				t.Errorf("changed-files content %q, want %q", fileData, *c.wantFile)
+			}
+			var raw map[string]json.RawMessage
+			data, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, &raw); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(raw["continue_ignored"]); got != strconv.Quote(c.wantIgnored) {
+				t.Errorf("continue_ignored %s, want %q", got, c.wantIgnored)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }

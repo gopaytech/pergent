@@ -245,13 +245,16 @@ func TestEnvelopeJSONNames(t *testing.T) {
 	if err := json.Unmarshal(body, &m); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"kind", "status", "reason", "commit", "skill", "usage", "coverage", "state", "sarif"} {
+	for _, k := range []string{"kind", "status", "reason", "commit", "skill", "usage", "coverage", "state", "sarif", "categories", "continue_ignored"} {
 		if _, ok := m[k]; !ok {
 			t.Errorf("key %q is missing", k)
 		}
 	}
-	if len(m) != 9 || string(m["kind"]) != `"security"` {
+	if len(m) != 11 || string(m["kind"]) != `"security"` {
 		t.Fatalf("keys = %d, kind = %s", len(m), m["kind"])
+	}
+	if string(m["categories"]) != "[]" || string(m["continue_ignored"]) != `""` {
+		t.Fatalf("categories = %s, continue_ignored = %s", m["categories"], m["continue_ignored"])
 	}
 	var e struct {
 		Skill struct{ Name, Commit string }
@@ -320,4 +323,46 @@ func TestBuildLimits(t *testing.T) {
 			t.Fatalf("body %d bytes, %q / %q, state %d", len(body), env.Status, env.Reason, len(env.State))
 		}
 	})
+}
+
+func TestBuildCategories(t *testing.T) {
+	t.Parallel()
+	lastGuard := Converted{Valid: true, RunStatus: "complete"}
+	for i := 0; i < 3; i++ {
+		r := okResult("high")
+		r.Properties["description"] = strings.Repeat("d", 1000)
+		lastGuard.Results = append(lastGuard.Results, r)
+	}
+	tests := []struct {
+		name       string
+		in         EndInput
+		lim        limits
+		wantCats   string
+		wantIgnore string
+	}{
+		{"full", EndInput{Out: validOut()}, defaultLimits, `[]`, `""`},
+		{"scoped", EndInput{Out: validOut(), Categories: []string{"injection", "obvious"}}, defaultLimits, `["injection","obvious"]`, `""`},
+		{"skill changed", EndInput{Out: validOut(), ContinueIgnored: ContinueSkillChanged}, defaultLimits, `[]`, `"the skill changed"`},
+		{"setup failure keeps them", EndInput{Stop: StopSetup, SetupCause: "x", Categories: []string{"obvious"}}, defaultLimits, `["obvious"]`, `""`},
+		{"last guard keeps them", EndInput{Out: lastGuard, Categories: []string{"obvious"},
+			State: map[string]string{"s": strings.Repeat("s", 4000)}}, limits{envelope: 2500, sarif: 5000, results: 10}, `["obvious"]`, `""`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in := tc.in
+			in.Manifest, in.Commit = envManifest(), "abc"
+			body, env := build(in, tc.lim)
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(body, &m); err != nil {
+				t.Fatal(err)
+			}
+			if string(m["categories"]) != tc.wantCats || string(m["continue_ignored"]) != tc.wantIgnore {
+				t.Fatalf("categories = %s, continue_ignored = %s", m["categories"], m["continue_ignored"])
+			}
+			if tc.name == "last guard keeps them" && (env.Status != "failed" || env.Reason != reasonCut) {
+				t.Fatalf("%q / %q", env.Status, env.Reason)
+			}
+		})
+	}
 }

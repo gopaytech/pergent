@@ -68,6 +68,10 @@ type Manifest struct {
 // TaskValues fill the placeholders of the task text.
 type TaskValues struct {
 	Skill, Target, Commit, Output, Prior string
+	// Categories are the scan categories to run. Empty means a full scan.
+	Categories []string
+	// ChangedFiles is the path of the changed-files list. Empty means none.
+	ChangedFiles string
 }
 
 // ParseManifest reads a manifest and checks every field. Unknown keys are an error.
@@ -118,13 +122,20 @@ func (m Manifest) TaskLine(v TaskValues) string {
 	if prior == "" {
 		prior = "none"
 	}
-	return strings.NewReplacer(
+	line := strings.NewReplacer(
 		"{skill}", v.Skill,
 		"{target}", v.Target,
 		"{commit}", v.Commit,
 		"{output}", v.Output,
 		"{prior}", prior,
 	).Replace(m.Task)
+	if len(v.Categories) > 0 {
+		line += " " + ScopeLine(v.Categories)
+	}
+	if v.ChangedFiles != "" {
+		line += " " + SkipLine(v.ChangedFiles)
+	}
+	return line
 }
 
 // readManifestFile opens path without following a link, checks that it is a
