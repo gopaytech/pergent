@@ -74,6 +74,10 @@ type Envelope struct {
 	Coverage Coverage          `json:"coverage"`
 	State    map[string]string `json:"state"`
 	SARIF    sarif.Log         `json:"sarif"`
+	// Categories is the scan scope in key order. It is [] for a full scan.
+	Categories []string `json:"categories"`
+	// ContinueIgnored is "" or the reason the continue key was not used.
+	ContinueIgnored string `json:"continue_ignored"`
 }
 
 // Stop says why the run ended.
@@ -103,6 +107,10 @@ type EndInput struct {
 	State         map[string]string
 	Usage         Usage
 	Manifest      Manifest
+	// Categories is the scan scope. Nil or empty means a full scan.
+	Categories []string
+	// ContinueIgnored is "" or ContinueSkillChanged.
+	ContinueIgnored string
 }
 
 // UsageFrom makes the usage of a scan. s is the final or last polled stats
@@ -171,6 +179,12 @@ func build(in EndInput, lim limits) ([]byte, Envelope) {
 		Usage:    in.Usage,
 		Coverage: in.Out.Coverage,
 		State:    map[string]string{},
+
+		Categories:      make([]string, len(in.Categories)),
+		ContinueIgnored: redact.String(in.ContinueIgnored),
+	}
+	for i, c := range in.Categories {
+		env.Categories[i] = redact.String(c)
 	}
 	env.Usage.Source = redact.String(in.Usage.Source)
 	env.Usage.Models = make([]ModelUsage, len(in.Usage.Models))
