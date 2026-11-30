@@ -340,6 +340,9 @@ func TestReadPriorContinue(t *testing.T) {
 		{name: "missing key", content: withFiles("")},
 		{name: "absolute", content: withFiles(`["/etc/x"]`)},
 		{name: "dot dot part", content: withFiles(`["a/../b"]`)},
+		{name: "dot part", content: withFiles(`["./a.go"]`)},
+		{name: "empty part", content: withFiles(`["a//b"]`)},
+		{name: "trailing slash", content: withFiles(`["a/"]`)},
 		{name: "dot dot in a name is fine", content: withFiles(`["docs/v1..v2.md"]`), want: []string{"docs/v1..v2.md"}},
 		{name: "backslash", content: withFiles(`["a\\b"]`)},
 		{name: "nul", content: withFiles(`["a\u0000b"]`)},
@@ -456,8 +459,11 @@ func TestWritePriorContinue(t *testing.T) {
 					t.Errorf("changed-files.txt = %q, want %q", got, *tt.wantChanged)
 				}
 				info, err := os.Stat(pr.ChangedFiles)
-				if err != nil || info.Mode().Perm() != 0o600 {
-					t.Errorf("mode = %v, err = %v", info.Mode(), err)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != 0o600 {
+					t.Errorf("mode = %v", info.Mode())
 				}
 			}
 			if len(tt.dismissed) > 0 {
@@ -474,7 +480,7 @@ func ptr(s string) *string { return &s }
 
 func TestSkipLine(t *testing.T) {
 	t.Parallel()
-	want := "Changed files: /w/prior/changed-files.txt lists every repository path that changed since the prior run, one per line. A prior covered unit in this run's scope none of whose prior reviewed_paths is in changed-files.txt stays covered with `prior_covered_same_source`: copy its owner and evidence, and do not hunt it again. Copy only its local_checks with method source, each unchanged, set its reviewed_paths to the union of their reviewed_paths, and keep its attempts, result_fingerprints and unresolved empty. A prior covered unit with no source check is current work."
+	want := "Changed files: /w/prior/changed-files.txt lists every repository path that changed since the prior run, one per line. A prior covered unit in this run's scope stays covered with `prior_covered_same_source` only when none of its prior reviewed_paths is a changed path or a folder that holds one, and no changed path is a new file in its area that no prior unit reviewed. Then copy its owner and evidence, and do not hunt it again: copy only its local_checks with method source, each unchanged, set its reviewed_paths to the union of their reviewed_paths, and keep its attempts, result_fingerprints and unresolved empty. Every other prior covered unit, and one with no source check, is current work."
 	if got := SkipLine("/w/prior/changed-files.txt"); got != want {
 		t.Errorf("SkipLine() = %q", got)
 	}

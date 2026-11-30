@@ -123,13 +123,13 @@ func ReadPrior(path string) (Prior, error) {
 }
 
 // validChangedPath is true for a repository path: not empty, not absolute, no
-// ".." part, and no backslash, NUL, CR or LF.
+// trailing slash, no "." or ".." or empty part, and no backslash, NUL, CR or LF.
 func validChangedPath(f string) bool {
-	if f == "" || strings.HasPrefix(f, "/") || strings.ContainsAny(f, "\\\x00\r\n") {
+	if f == "" || strings.HasPrefix(f, "/") || strings.HasSuffix(f, "/") || strings.ContainsAny(f, "\\\x00\r\n") {
 		return false
 	}
 	for _, part := range strings.Split(f, "/") {
-		if part == ".." {
+		if part == "" || part == "." || part == ".." {
 			return false
 		}
 	}
@@ -211,7 +211,7 @@ func WritePrior(p Prior, m Manifest, skillDir, dir string) (PriorRun, error) {
 // code or a tool may give another result with the same source, so it is
 // current work.
 func SkipLine(changedFiles string) string {
-	return fmt.Sprintf("Changed files: %s lists every repository path that changed since the prior run, one per line. A prior covered unit in this run's scope none of whose prior reviewed_paths is in changed-files.txt stays covered with `prior_covered_same_source`: copy its owner and evidence, and do not hunt it again. Copy only its local_checks with method source, each unchanged, set its reviewed_paths to the union of their reviewed_paths, and keep its attempts, result_fingerprints and unresolved empty. A prior covered unit with no source check is current work.", changedFiles)
+	return fmt.Sprintf("Changed files: %s lists every repository path that changed since the prior run, one per line. A prior covered unit in this run's scope stays covered with `prior_covered_same_source` only when none of its prior reviewed_paths is a changed path or a folder that holds one, and no changed path is a new file in its area that no prior unit reviewed. Then copy its owner and evidence, and do not hunt it again: copy only its local_checks with method source, each unchanged, set its reviewed_paths to the union of their reviewed_paths, and keep its attempts, result_fingerprints and unresolved empty. Every other prior covered unit, and one with no source check, is current work.", changedFiles)
 }
 
 // mergeDismissals puts the dismissals into the findings text as rejected

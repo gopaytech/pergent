@@ -87,6 +87,7 @@ const (
 	causeOpencode = "opencode is not usable"
 	causeWork     = "the work folder could not be made"
 	causeConfig   = "the opencode config could not be made"
+	causeCats     = "categories need the security-audit skill"
 )
 
 // scanInputs are the parsed flags and variables of `pergent scan`.
@@ -367,6 +368,9 @@ func (s *scanner) scan(ctx context.Context) int {
 	m, entry, err := loadScanSkill(in.skillDir)
 	if err != nil {
 		return s.setupFailed(causeSkill, err.Error())
+	}
+	if len(in.categories) > 0 && m.Output.Format != scan.FormatCloudflare {
+		return s.setupFailed(causeCats, "the skill output format is "+m.Output.Format)
 	}
 	s.manifest = m
 	if in.maxTurns == 0 {

@@ -31,7 +31,7 @@ stdout carries only the envelope, and only with `--result -`. All logs go to std
 | `--head` | A full lowercase commit SHA. Required with `--source-url`. Without it, the clone's `HEAD` must equal it when it is set, and pergent reads `HEAD` when it is not. Either way it is the envelope's `commit`. |
 | `--skill` | The skill folder. Default `/opt/pergent/security-skills/security-audit`. Trusted, must be outside `--repo-path`. |
 | `--prior` / `$PERGENT_SCAN_PRIOR` | Optional JSON file, trusted, outside `--repo-path`, at most 800 KiB. pergent follows its links first (a Kubernetes Secret item is a link, `prior.json -> ..data/prior.json`): the real path must be outside `--repo-path` and a regular file. A file that can't be read or is malformed is a warning: the scan runs with no prior. See [The prior file](#the-prior-file) for its shape and the `continue` key. |
-| `--categories` / `$PERGENT_SCAN_CATEGORIES` | Optional. A comma list of category keys (see [Categories](#categories)). Empty or not set is a full scan. An unknown key, `other`, a key in another case, a duplicate or an empty item is a usage error. A flag that is set wins over the variable. |
+| `--categories` / `$PERGENT_SCAN_CATEGORIES` | Optional. A comma list of category keys (see [Categories](#categories)). Empty or not set is a full scan. An unknown key, `other`, a key in another case, a duplicate or an empty item is a usage error. A skill whose output format is not `cloudflare-findings` can not use it: the scan fails at setup with exit 3 and the cause `categories need the security-audit skill`. A flag that is set wins over the variable. |
 | `--context-limit` / `$PERGENT_CONTEXT_LIMIT` | Optional. The model's context window in tokens, for a model opencode has no limits for. Empty or 0 means not set. Set both limits, or neither: when only one is set, pergent writes the other as 0, and opencode then ignores its own value for it. A negative value or text is a usage error. A flag that is not 0 wins over the variable. |
 | `--output-limit` / `$PERGENT_OUTPUT_LIMIT` | Optional. The most tokens one reply may use, thinking included. Same rules as `--context-limit`. |
 | `--max-turns` | The main agent's step limit, 5 to 1000. Default: the manifest's `steps.main`. |
@@ -133,17 +133,17 @@ A scan can cover only some attack classes. `--categories` takes these keys. The 
 | Case | What pergent writes | Skip line in the task | `continue_ignored` |
 |---|---|---|---|
 | No `continue` key | The state files and the dismissals, as for a Fresh scan. | No | `""` |
-| Same skill commit, `changed_files` is a list | The state files, the dismissals and `changed-files.txt`. | Yes | `""` |
+| Same skill commit, `changed_files` is a list, and the prior state has `coverage-ledger.json` | The state files, the dismissals and `changed-files.txt`. | Yes | `""` |
 | Same skill commit, `changed_files` is `null` | The state files and the dismissals. No `changed-files.txt`. | No | `""` |
 | The skill commit is not the manifest's commit | The findings and the dismissals. No `coverage-ledger.json`, no `changed-files.txt`. | No | `the skill changed` |
 
 The skill commit is the same only when it is byte for byte the manifest's `commit`. An empty or missing `skill_commit` is not the same.
 
-The skip line tells the skill to keep a prior covered unit when none of its prior `reviewed_paths` is in `changed-files.txt`. It then marks the unit `prior_covered_same_source`. A carried unit keeps only its source-method checks, because a `local` check needs an artifact that the new run owns. A prior covered unit with no source check is current work.
+The skip line tells the skill when it may keep a prior covered unit. The unit stays covered only when none of its prior `reviewed_paths` is a changed path or a folder that holds one. A changed path that is a new file in the unit's area, and that no prior unit reviewed, also makes the unit current work. A kept unit is marked `prior_covered_same_source`. It keeps only its source-method checks, because a `local` check needs an artifact that the new run owns. Every other prior covered unit, and one with no source check, is current work.
 
 `changed-files.txt` is in the prior folder, beside `run-1`. Each path is on its own line, ends with `\n`, in the given order. The file mode is 0600.
 
-A changed path is valid when it is not empty, has no leading `/`, has no `..` part (split on `/`), and has no `\`, NUL, CR or LF. One invalid path makes the whole list unknown. pergent writes a log line with the index of the path, never the path, and the scan goes on: it is never an error.
+A changed path is valid when it is not empty, has no leading or trailing `/`, has no `.`, `..` or empty part (split on `/`, so `./a`, `a//b` and `a/` are not valid), and has no `\`, NUL, CR or LF. One invalid path makes the whole list unknown. pergent writes a log line with the index of the path, never the path, and the scan goes on: it is never an error.
 
 A scan of an image older than v0.15.0 refuses the `continue` key. So pergent.sh leaves it out of a Fresh prior.
 

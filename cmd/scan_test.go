@@ -1016,6 +1016,25 @@ func rawCategories(t *testing.T, path string) string {
 	return string(v)
 }
 
+// sarifSkill is a skill folder whose manifest output format is sarif.
+func sarifSkill(t *testing.T) string {
+	t.Helper()
+	dir := scanSkillDir(t)
+	path := filepath.Join(dir, scan.ManifestFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := strings.Replace(string(data), "format: cloudflare-findings", "format: sarif", 1)
+	if out == string(data) {
+		t.Fatal("manifest has no cloudflare-findings format")
+	}
+	if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestScanCategories(t *testing.T) {
 	scanEnv(t, nil)
 	repo, _ := scanClone(t, nil)
@@ -1028,12 +1047,15 @@ func TestScanCategories(t *testing.T) {
 		wantScope string
 		wantCats  string
 		wantExit  int
+		skill     string
+		wantCause string
 	}{
-		{"full", nil, nil, "", `[]`, 0},
-		{"flag", []string{"--categories", "obvious,injection"}, nil, scan.ScopeLine([]string{"injection", "obvious"}), `["injection","obvious"]`, 0},
-		{"env", nil, map[string]string{"PERGENT_SCAN_CATEGORIES": "web-auth"}, scan.ScopeLine([]string{"web-auth"}), `["web-auth"]`, 0},
-		{"empty flag beats env", []string{"--categories="}, map[string]string{"PERGENT_SCAN_CATEGORIES": "obvious"}, "", `[]`, 0},
-		{"setup failure", []string{"--categories", "obvious", "--skill", noManifest}, nil, "", `["obvious"]`, 3},
+		{"full", nil, nil, "", `[]`, 0, "", ""},
+		{"flag", []string{"--categories", "obvious,injection"}, nil, scan.ScopeLine([]string{"injection", "obvious"}), `["injection","obvious"]`, 0, "", ""},
+		{"env", nil, map[string]string{"PERGENT_SCAN_CATEGORIES": "web-auth"}, scan.ScopeLine([]string{"web-auth"}), `["web-auth"]`, 0, "", ""},
+		{"empty flag beats env", []string{"--categories="}, map[string]string{"PERGENT_SCAN_CATEGORIES": "obvious"}, "", `[]`, 0, "", ""},
+		{"setup failure", []string{"--categories", "obvious", "--skill", noManifest}, nil, "", `["obvious"]`, 3, "", ""},
+		{"custom skill output format", []string{"--categories", "obvious"}, nil, "", `["obvious"]`, 3, sarifSkill(t), "categories need the security-audit skill"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1042,9 +1064,18 @@ func TestScanCategories(t *testing.T) {
 			var message string
 			f := &fakeScan{files: allFixtures, check: func(o runner.Options) { message = o.Message }}
 			st := newScanTest()
-			args := append([]string{"--repo-path", repo, "--skill", skill, "--result", out}, c.args...)
+			sk := skill
+			if c.skill != "" {
+				sk = c.skill
+			}
+			args := append([]string{"--repo-path", repo, "--skill", sk, "--result", out}, c.args...)
 			if code := runScan(context.Background(), args, st.deps(f.run(t), fixedStats(1))); code != c.wantExit {
 				t.Fatalf("exit %d, want %d; stderr:\n%s", code, c.wantExit, st.stderr.String())
+			}
+			if c.wantCause != "" {
+				if env := readEnvelope(t, out); env.Status != "failed" || env.Reason != "the scan could not start: "+c.wantCause {
+					t.Errorf("status %q reason %q", env.Status, env.Reason)
+				}
 			}
 			if got := rawCategories(t, out); got != c.wantCats {
 				t.Errorf("categories %s, want %s", got, c.wantCats)
