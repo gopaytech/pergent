@@ -9,9 +9,11 @@ Built-in skills embedded in the binary:
 | Name | Description |
 |---|---|
 | `code-review` | General code quality, bugs, clarity, performance, security |
+| `reliability-code-review` | Network reliability only: HTTP/1.1, HTTP/2 and gRPC clients and servers, deadlines, retries, connection pools, keepalive, graceful shutdown, and the deployment and proxy config around them. Skips test files and Markdown, and runs with no [path rules](rules.md) |
 
 ```bash
 pergent --skill code-review
+pergent --skill code-review --skill reliability-code-review
 ```
 
 ## Custom Skills
