@@ -19,7 +19,8 @@ import (
 var presetFiles embed.FS
 
 var presets = map[string]string{
-	"code-review": "presets/code-review.md",
+	"code-review":             "presets/code-review.md",
+	"reliability-code-review": "presets/reliability-code-review.md",
 }
 
 type Skill struct {

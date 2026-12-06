@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gopaytech/pergent/scope"
 )
 
 func TestLoad_WithFrontmatter(t *testing.T) {
@@ -136,6 +138,47 @@ func TestParse_HasBlocking(t *testing.T) {
 				t.Errorf("HasBlocking = %v, want %v", s.HasBlocking, tt.want)
 			}
 		})
+	}
+}
+
+// TestPresetsLoad parses every preset, so a bad frontmatter field or glob in
+// an embedded skill fails here and not on a user's first review.
+func TestPresetsLoad(t *testing.T) {
+	for name := range presets {
+		s, err := LoadPreset(name)
+		if err != nil {
+			t.Errorf("LoadPreset(%q) error: %v", name, err)
+			continue
+		}
+		if s.Name != name {
+			t.Errorf("LoadPreset(%q).Name = %q", name, s.Name)
+		}
+		if !s.HasBlocking {
+			t.Errorf("preset %q has no ## Blocking section", name)
+		}
+	}
+}
+
+func TestResolve_ReliabilityPreset(t *testing.T) {
+	s, err := Resolve("reliability-code-review")
+	if err != nil {
+		t.Fatalf("Resolve() error: %v", err)
+	}
+	if !s.NoRules {
+		t.Error("NoRules = false, want true (path rules are general code review, off topic here)")
+	}
+	if len(s.Paths) != 0 {
+		t.Errorf("Paths = %v, want none (every changed file is in scope)", s.Paths)
+	}
+	for _, f := range []string{"client_test.go", "pkg/http/client_test.go", "web/src/api.test.ts", "svc/src/test/java/ClientTest.java", "docs/guide.md"} {
+		if !scope.MatchAny(s.Exclude, f) {
+			t.Errorf("%s is in scope, want excluded", f)
+		}
+	}
+	for _, f := range []string{"pkg/http/client.go", "web/src/api.ts", "svc/src/main/java/Client.java", "deploy/values.yaml"} {
+		if scope.MatchAny(s.Exclude, f) {
+			t.Errorf("%s is excluded, want in scope", f)
+		}
 	}
 }
 
