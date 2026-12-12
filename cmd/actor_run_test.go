@@ -28,10 +28,18 @@ type fakeServer struct {
 	waitSeconds  int
 	sleeps       []time.Duration
 	nameFilePath string
+	exe          string
+	defaultName  string
+	stderrW      io.Writer
 }
 
 func newFakeServer(t *testing.T, bundle map[string]any) *fakeServer {
 	t.Helper()
+	// The inner command must start with "agent" or "scan". A test script drops
+	// that word and runs the rest with sh.
+	if a, ok := bundle["args"].([]string); ok && len(a) > 0 && a[0] != "agent" && a[0] != "scan" {
+		bundle["args"] = append([]string{"agent"}, a...)
+	}
 	f := &fakeServer{bundleCode: 200, bundle: bundle, statusCode: 200}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -70,12 +78,20 @@ func newFakeServer(t *testing.T, bundle map[string]any) *fakeServer {
 	if err := os.WriteFile(f.nameFilePath, []byte("actor-1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.exe = filepath.Join(t.TempDir(), "fake-pergent")
+	if err := os.WriteFile(f.exe, []byte("#!/bin/sh\nshift\nexec /bin/sh \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return f
 }
 
 func (f *fakeServer) run(t *testing.T, token string, environ []string, args ...string) (int, string) {
 	t.Helper()
 	var stderr bytes.Buffer
+	var errW io.Writer = &stderr
+	if f.stderrW != nil {
+		errW = f.stderrW
+	}
 	if args == nil {
 		args = []string{"--base-url", f.srv.URL, "--name-file", f.nameFilePath}
 	}
@@ -86,11 +102,12 @@ func (f *fakeServer) run(t *testing.T, token string, environ []string, args ...s
 			}
 			return ""
 		},
-		Environ:    func() []string { return environ },
-		Stderr:     &stderr,
-		Executable: func() (string, error) { return "/bin/sh", nil },
-		HTTP:       f.srv.Client(),
-		Sleep:      func(d time.Duration) { f.sleeps = append(f.sleeps, d) },
+		Environ:         func() []string { return environ },
+		Stderr:          errW,
+		Executable:      func() (string, error) { return f.exe, nil },
+		DefaultNameFile: f.defaultName,
+		HTTP:            f.srv.Client(),
+		Sleep:           func(d time.Duration) { f.sleeps = append(f.sleeps, d) },
 	})
 	return code, stderr.String()
 }
@@ -216,11 +233,12 @@ func TestActorRunStatusDown(t *testing.T) {
 
 func TestActorRunUsage(t *testing.T) {
 	f := newFakeServer(t, map[string]any{"version": 1, "args": []string{"-c", "exit 0"}})
+	f.defaultName = filepath.Join(t.TempDir(), "no-such-default")
 	for _, args := range [][]string{
 		{"--name-file", f.nameFilePath},
 		{"--base-url=ftp://x", "--name-file", f.nameFilePath},
 		{"--base-url=https://u:p@x", "--name-file", f.nameFilePath},
-		{"--base-url", f.srv.URL},
+		{"--base-url", f.srv.URL}, // the default name file does not exist
 		{"--base-url", f.srv.URL, "--name-file", filepath.Join(t.TempDir(), "missing")},
 	} {
 		if code, _ := f.run(t, "PLACEHOLDER", nil, args...); code != 2 {
@@ -234,6 +252,23 @@ func TestActorRunUsage(t *testing.T) {
 	}
 	if f.requests != 0 {
 		t.Errorf("requests = %d", f.requests)
+	}
+	// The message names the path and keeps the cause.
+	_, msg := f.run(t, "PLACEHOLDER", nil, "--base-url", f.srv.URL)
+	if !strings.Contains(msg, f.defaultName) || !strings.Contains(msg, "no such file") {
+		t.Errorf("message = %q", msg)
+	}
+}
+
+func TestActorRunDefaultNameFile(t *testing.T) {
+	f := newFakeServer(t, map[string]any{"version": 1, "args": []string{"-c", "exit 0"}})
+	f.defaultName = f.nameFilePath
+	code, msg := f.run(t, "PLACEHOLDER", nil, "--base-url", f.srv.URL)
+	if code != 0 {
+		t.Fatalf("exit = %d: %s", code, msg)
+	}
+	if len(f.statuses) != 1 {
+		t.Fatalf("posts = %d", len(f.statuses))
 	}
 }
 
@@ -304,5 +339,93 @@ func TestActorRunPlaceholderTokensKept(t *testing.T) {
 	}
 	if _, _, tail := f.post(0); tail != "PLACEHOLDER,PLACEHOLDER" {
 		t.Errorf("tail = %q", tail)
+	}
+}
+
+func TestActorRunCheckoutStatusDown(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "marker")
+	f := newFakeServer(t, map[string]any{
+		"version": 1, "args": []string{"-c", "touch " + marker},
+		"checkout": map[string]any{"script": "exit 0"},
+	})
+	f.statusCode = 503
+	code, msg := f.run(t, "PLACEHOLDER", nil)
+	if code != 70 {
+		t.Fatalf("exit = %d", code)
+	}
+	if !strings.Contains(msg, "checkout status not delivered; not running the agent") {
+		t.Errorf("stderr = %q", msg)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the agent ran without a delivered checkout status")
+	}
+	for _, s := range f.statuses {
+		if s["step"] != "checkout" {
+			t.Errorf("unexpected post %v", s)
+		}
+	}
+}
+
+func TestActorRunBadArgs(t *testing.T) {
+	for _, args := range [][]string{{}, {"review", "x"}} {
+		root := t.TempDir()
+		f := newFakeServer(t, map[string]any{
+			"version": 1, "args": args,
+			"files": []map[string]any{{"path": filepath.Join(root, "x"), "mode": 0, "data": base64.StdEncoding.EncodeToString([]byte("x"))}},
+		})
+		// newFakeServer must not rewrite these.
+		f.bundle["args"] = args
+		code, _ := f.run(t, "PLACEHOLDER", nil)
+		if code != 70 {
+			t.Fatalf("%v: exit = %d", args, code)
+		}
+		if len(f.statuses) != 1 {
+			t.Fatalf("%v: posts = %d", args, len(f.statuses))
+		}
+		if s, c, _ := f.post(0); s != "bundle" || c != 70 {
+			t.Errorf("post = %s/%d", s, c)
+		}
+		if _, err := os.Stat(filepath.Join(root, "x")); err == nil {
+			t.Errorf("%v: a file was written", args)
+		}
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestActorRunBrokenStderr(t *testing.T) {
+	f := newFakeServer(t, map[string]any{
+		"version": 1, "args": []string{"-c", "echo hello"},
+		"checkout": map[string]any{"script": "echo co"},
+	})
+	f.stderrW = brokenWriter{}
+	code, _ := f.run(t, "PLACEHOLDER", nil)
+	if code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	if len(f.statuses) != 2 {
+		t.Fatalf("posts = %d", len(f.statuses))
+	}
+	if _, _, tail := f.post(1); !strings.Contains(tail, "hello") {
+		t.Errorf("tail = %q", tail)
+	}
+}
+
+func TestActorRunCheckoutEnvIsProcessEnv(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out")
+	f := newFakeServer(t, map[string]any{
+		"version": 1, "args": []string{"-c", "exit 0"},
+		"env":      map[string]string{"ONLY_BUNDLE": "yes"},
+		"checkout": map[string]any{"script": `printf "%s|%s" "$ONLY_BUNDLE" "$FROM_PROC" > ` + out},
+	})
+	code, _ := f.run(t, "PLACEHOLDER", []string{"FROM_PROC=p", "PATH=/usr/bin:/bin"})
+	if code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	got, _ := os.ReadFile(out)
+	if string(got) != "|p" {
+		t.Errorf("checkout env = %q", got)
 	}
 }

@@ -195,6 +195,63 @@ func TestPostStatusRetries(t *testing.T) {
 	}
 }
 
+func TestPostStatusRetriesRunOut(t *testing.T) {
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&n, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	rs := &recSleep{}
+	if _, err := newClient(srv.URL, rs).PostStatus(context.Background(), Status{Step: StepBundle}); err == nil {
+		t.Fatal("want an error")
+	}
+	if n != 4 {
+		t.Fatalf("requests = %d", n)
+	}
+	if len(rs.calls) != 3 || rs.calls[0] != 2*time.Second || rs.calls[1] != 4*time.Second || rs.calls[2] != 8*time.Second {
+		t.Fatalf("sleeps = %v", rs.calls)
+	}
+}
+
+func TestPostStatus400NotRetried(t *testing.T) {
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&n, 1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	rs := &recSleep{}
+	if _, err := newClient(srv.URL, rs).PostStatus(context.Background(), Status{Step: StepBundle}); err == nil {
+		t.Fatal("want an error")
+	}
+	if n != 1 || len(rs.calls) != 0 {
+		t.Fatalf("requests = %d, sleeps = %v", n, rs.calls)
+	}
+}
+
+func TestBodyOverLimit(t *testing.T) {
+	old := maxBody
+	maxBody = 10
+	defer func() { maxBody = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "0123456789ABC")
+	}))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x", Path: "g"})
+	if err == nil || !strings.Contains(err.Error(), "over 64 MiB") {
+		t.Fatalf("err = %v", err)
+	}
+	// Exactly at the limit is fine.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "0123456789")
+	}))
+	defer srv2.Close()
+	if _, err := newClient(srv2.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x", Path: "g"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDownloadAbsoluteSameOrigin(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "graph")

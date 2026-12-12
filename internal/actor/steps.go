@@ -14,6 +14,25 @@ import (
 	"time"
 )
 
+// BestEffort wraps w so that a write error is ignored. Output collection must
+// never stop because a log destination (such as stderr) is broken.
+func BestEffort(w io.Writer) io.Writer { return bestEffort{w} }
+
+type bestEffort struct{ w io.Writer }
+
+func (b bestEffort) Write(p []byte) (int, error) {
+	_, _ = b.w.Write(p)
+	return len(p), nil
+}
+
+// CheckArgs refuses a bundle whose args do not start with "agent" or "scan".
+func CheckArgs(b Bundle) error {
+	if len(b.Args) == 0 || (b.Args[0] != "agent" && b.Args[0] != "scan") {
+		return errors.New("bundle args must start with agent or scan")
+	}
+	return nil
+}
+
 // CheckPaths refuses a bundle whose Files or Downloads paths are not absolute
 // and clean. It runs before anything is written.
 func CheckPaths(b Bundle) error {
@@ -96,7 +115,8 @@ func RunCheckout(ctx context.Context, c Checkout, env []string, out io.Writer) (
 }
 
 // RunInner runs the inner command. err is set only when the process could not
-// start; a non-zero exit is returned as exitCode with a nil err.
+// start; a non-zero exit is returned as exitCode with a nil err. A failing out
+// writer is the caller's concern: pass a writer that never fails.
 func RunInner(ctx context.Context, exe string, args, env []string, out io.Writer) (exitCode int, err error) {
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Env = env

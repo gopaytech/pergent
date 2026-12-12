@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,9 +25,14 @@ type actorRunDeps struct {
 	Executable func() (string, error)
 	HTTP       *http.Client
 	Sleep      func(time.Duration)
+	// DefaultNameFile replaces the default name file path. Empty means the real one.
+	DefaultNameFile string
 }
 
-const actorRunUsage = "usage: pergent actor-run --base-url <http(s) URL> --name-file <path>"
+// defaultNameFile is where the actor name is written inside an actor.
+const defaultNameFile = "/run/pergent/actor/actor-name"
+
+const actorRunUsage = "usage: pergent actor-run --base-url <http(s) URL> [--name-file <path>]"
 
 // actorRunMain runs `pergent actor-run` and exits with its exit code.
 func actorRunMain(args []string) {
@@ -47,9 +54,6 @@ func parseActorRun(args []string) (baseURL, nameFile string, usageErr string) {
 	}
 	if baseURL == "" {
 		return "", "", "--base-url is required"
-	}
-	if nameFile == "" {
-		return "", "", "--name-file is required"
 	}
 	u, err := url.Parse(baseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
@@ -80,9 +84,19 @@ func runActorRun(ctx context.Context, args []string, d actorRunDeps) int {
 	if msg != "" {
 		return usage(msg)
 	}
+	if nameFile == "" {
+		nameFile = defaultNameFile
+		if d.DefaultNameFile != "" {
+			nameFile = d.DefaultNameFile
+		}
+	}
 	raw, err := os.ReadFile(nameFile)
 	if err != nil {
-		return usage("cannot read the name file")
+		var pe *fs.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err
+		}
+		return usage(fmt.Sprintf("cannot read %s: %v", nameFile, err))
 	}
 	name := strings.TrimSpace(string(raw))
 	if name == "" {
@@ -102,14 +116,17 @@ func runActorRun(ctx context.Context, args []string, d actorRunDeps) int {
 	if sleep == nil {
 		sleep = time.Sleep
 	}
-	post := func(step string, code int, tail *actor.Tail) int {
+	// post returns the wait the server asks for and whether the status was
+	// delivered. A failed post never changes an exit code by itself.
+	post := func(step string, code int, tail *actor.Tail) (wait int, ok bool) {
 		wait, err := client.PostStatus(ctx, actor.Status{Step: step, ExitCode: code, LogTail: tail.String()})
 		if err != nil {
 			logf("could not post the %s status: %v", step, err)
-			return 0
+			return 0, false
 		}
-		return wait
+		return wait, true
 	}
+	stderr := actor.BestEffort(d.Stderr)
 
 	// setupFail posts a setup failure and returns the setup exit code.
 	setupFail := func(err error) int {
@@ -122,6 +139,9 @@ func runActorRun(ctx context.Context, args []string, d actorRunDeps) int {
 
 	b, err := client.Bundle(ctx)
 	if err != nil {
+		return setupFail(err)
+	}
+	if err := actor.CheckArgs(b); err != nil {
 		return setupFail(err)
 	}
 	if err := actor.CheckPaths(b); err != nil {
@@ -140,17 +160,24 @@ func runActorRun(ctx context.Context, args []string, d actorRunDeps) int {
 		}
 	}
 
-	env := actor.MergeEnv(d.Environ(), b.Env)
+	procEnv := d.Environ()
+	env := actor.MergeEnv(procEnv, b.Env)
 
 	if b.Checkout != nil {
 		tail := actor.NewTail(actor.TailBytes)
-		code, err := actor.RunCheckout(ctx, *b.Checkout, env, io.MultiWriter(d.Stderr, tail))
+		code, err := actor.RunCheckout(ctx, *b.Checkout, procEnv, io.MultiWriter(tail, stderr))
 		if err != nil {
 			return setupFail(err)
 		}
-		wait := post(actor.StepCheckout, code, tail)
+		wait, ok := post(actor.StepCheckout, code, tail)
 		if code != 0 {
 			return exitCodeFor(code)
+		}
+		if !ok {
+			// The server removes the git credential when it gets this status.
+			// Without it the agent would run with the credential still active.
+			logf("checkout status not delivered; not running the agent")
+			return actor.ExitSetup
 		}
 		if wait > 0 {
 			sleep(time.Duration(wait) * time.Second)
@@ -161,7 +188,7 @@ func runActorRun(ctx context.Context, args []string, d actorRunDeps) int {
 	tail := actor.NewTail(actor.TailBytes)
 	var code int
 	if err == nil {
-		code, err = actor.RunInner(ctx, exe, b.Args, env, io.MultiWriter(d.Stderr, tail))
+		code, err = actor.RunInner(ctx, exe, b.Args, env, io.MultiWriter(tail, stderr))
 	}
 	if err != nil {
 		logf("cannot run the inner command: %v", err)

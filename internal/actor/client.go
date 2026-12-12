@@ -27,8 +27,10 @@ const (
 	requestTimeout  = 30 * time.Second
 	bundleRetryWait = 2 * time.Second
 	bundleMaxWait   = 60 * time.Second
-	maxBody         = 64 << 20
 )
+
+// maxBody is the largest response body the client reads.
+var maxBody int64 = 64 << 20
 
 // statusDelays are the waits before each retry of PostStatus.
 var statusDelays = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second}
@@ -127,9 +129,12 @@ func (c *Client) do(ctx context.Context, method, target string, body []byte) (in
 		return 0, nil, fmt.Errorf("request failed: %s", scrub(err, c.Token))
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("read response: %s", scrub(err, c.Token))
+	}
+	if int64(len(data)) > maxBody {
+		return 0, nil, errors.New("response over 64 MiB")
 	}
 	return resp.StatusCode, data, nil
 }
