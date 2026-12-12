@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCheckPathsRefuses(t *testing.T) {
@@ -121,5 +122,29 @@ func TestRunInnerExitCode(t *testing.T) {
 func TestRunInnerNoBinary(t *testing.T) {
 	if _, err := RunInner(context.Background(), "/nope", nil, os.Environ(), &bytes.Buffer{}); err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func TestRunCheckoutBaseEnvWins(t *testing.T) {
+	var out bytes.Buffer
+	_, err := RunCheckout(context.Background(),
+		Checkout{Script: "echo $FOO", Dir: t.TempDir(), Env: map[string]string{"FOO": "b"}}, []string{"FOO=a"}, &out)
+	if err != nil || strings.TrimSpace(out.String()) != "a" {
+		t.Fatalf("err=%v out=%q", err, out.String())
+	}
+}
+
+func TestRunCheckoutHeldPipeDoesNotBlock(t *testing.T) {
+	old := waitDelay
+	waitDelay = 200 * time.Millisecond
+	defer func() { waitDelay = old }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	// The background sleep holds stdout open after sh is killed.
+	RunCheckout(ctx, Checkout{Script: "sleep 30 & sleep 30", Dir: t.TempDir()}, os.Environ(), &bytes.Buffer{})
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("RunCheckout blocked for %s", d)
 	}
 }

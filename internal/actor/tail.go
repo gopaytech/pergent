@@ -30,12 +30,18 @@ func (t *Tail) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// String returns the kept bytes as valid UTF-8. A leading rune that was cut in
-// half is dropped.
+// String returns the kept bytes as valid UTF-8, at most max bytes long. Bytes
+// that are not valid UTF-8 (a rune cut in half, binary output) are dropped, so
+// the result is never longer than what was kept.
 func (t *Tail) String() string {
-	b := t.buf
-	for i := 0; i < utf8.UTFMax-1 && len(b) > 0 && !utf8.RuneStart(b[0]); i++ {
-		b = b[1:]
+	var sb strings.Builder
+	sb.Grow(len(t.buf))
+	for b := t.buf; len(b) > 0; {
+		r, n := utf8.DecodeRune(b)
+		if r != utf8.RuneError || n != 1 {
+			sb.Write(b[:n])
+		}
+		b = b[n:]
 	}
-	return strings.ToValidUTF8(string(b), "�")
+	return sb.String()
 }

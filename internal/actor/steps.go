@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // CheckPaths refuses a bundle whose Files or Downloads paths are not absolute
@@ -102,10 +103,19 @@ func RunInner(ctx context.Context, exe string, args, env []string, out io.Writer
 	return run(cmd, out)
 }
 
+// waitDelay is how long to wait for output pipes after the process is gone. A
+// grandchild that still holds a pipe must not block the run.
+var waitDelay = 5 * time.Second
+
 func run(cmd *exec.Cmd, out io.Writer) (int, error) {
 	cmd.Stdout = out
 	cmd.Stderr = out
+	cmd.WaitDelay = waitDelay
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The process exited 0 but a child still held the pipe.
+		return 0, nil
+	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		return ee.ExitCode(), nil

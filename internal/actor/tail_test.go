@@ -1,6 +1,7 @@
 package actor
 
 import (
+	"bytes"
 	"testing"
 	"unicode/utf8"
 )
@@ -36,5 +37,25 @@ func TestTailBounded(t *testing.T) {
 	}
 	if len(tl.buf) > 16+10 {
 		t.Fatalf("buffer grew to %d bytes", len(tl.buf))
+	}
+}
+
+func TestTailBinaryBounded(t *testing.T) {
+	tl := NewTail(8)
+	tl.Write(bytes.Repeat([]byte{0xff}, 100))
+	got := tl.String()
+	if len(got) > 8 || !utf8.ValidString(got) {
+		t.Fatalf("String() = %q (len %d)", got, len(got))
+	}
+}
+
+func TestTailCutRune(t *testing.T) {
+	for cut := 1; cut <= 3; cut++ {
+		tl := NewTail(cut)
+		tl.Write([]byte("a😀")) // 4-byte rune
+		got := tl.String()
+		if !utf8.ValidString(got) || len(got) > cut {
+			t.Errorf("cut %d: String() = %q", cut, got)
+		}
 	}
 }
