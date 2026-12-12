@@ -22,6 +22,7 @@ type fakeServer struct {
 	requests     int
 	statuses     []map[string]any
 	bundleCode   int
+	bundle409    int
 	bundle       map[string]any
 	statusCode   int
 	waitSeconds  int
@@ -38,6 +39,13 @@ func newFakeServer(t *testing.T, bundle map[string]any) *fakeServer {
 		f.requests++
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/actors/actor-1/bundle":
+			if f.bundle409 != 0 {
+				if f.bundle409 > 0 {
+					f.bundle409--
+				}
+				w.WriteHeader(409)
+				return
+			}
 			if f.bundleCode != 200 {
 				w.WriteHeader(f.bundleCode)
 				return
@@ -249,6 +257,52 @@ func TestActorRunEnvKept(t *testing.T) {
 		t.Fatalf("exit = %d", code)
 	}
 	if _, _, tail := f.post(0); tail != "PLACEHOLDER" {
+		t.Errorf("tail = %q", tail)
+	}
+}
+
+func TestActorRunBundleNotReadyThenOK(t *testing.T) {
+	f := newFakeServer(t, map[string]any{"version": 1, "args": []string{"-c", "exit 0"}})
+	f.bundle409 = 5
+	code, _ := f.run(t, "PLACEHOLDER", nil)
+	if code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	if len(f.sleeps) != 5 {
+		t.Fatalf("sleeps = %v", f.sleeps)
+	}
+	for _, d := range f.sleeps {
+		if d != 2*time.Second {
+			t.Errorf("sleep = %v", d)
+		}
+	}
+}
+
+func TestActorRunBundleNeverReady(t *testing.T) {
+	f := newFakeServer(t, nil)
+	f.bundle409 = -1
+	code, _ := f.run(t, "PLACEHOLDER", nil)
+	if code != 70 {
+		t.Fatalf("exit = %d", code)
+	}
+	if len(f.statuses) != 1 {
+		t.Fatalf("posts = %d", len(f.statuses))
+	}
+	if s, c, _ := f.post(0); s != "bundle" || c != 70 {
+		t.Errorf("post = %s/%d", s, c)
+	}
+}
+
+func TestActorRunPlaceholderTokensKept(t *testing.T) {
+	f := newFakeServer(t, map[string]any{
+		"version": 1, "args": []string{"-c", `printf "%s,%s" "$PERGENT_RESULT_TOKEN" "$GIT_TOKEN"`},
+		"env": map[string]string{"PERGENT_RESULT_TOKEN": "real", "GIT_TOKEN": "real"},
+	})
+	code, _ := f.run(t, "PLACEHOLDER", []string{"PERGENT_RESULT_TOKEN=PLACEHOLDER", "GIT_TOKEN=PLACEHOLDER"})
+	if code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	if _, _, tail := f.post(0); tail != "PLACEHOLDER,PLACEHOLDER" {
 		t.Errorf("tail = %q", tail)
 	}
 }
