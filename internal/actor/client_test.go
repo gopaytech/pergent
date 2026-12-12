@@ -1,0 +1,196 @@
+package actor
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type recSleep struct{ calls []time.Duration }
+
+func (r *recSleep) sleep(d time.Duration) { r.calls = append(r.calls, d) }
+
+func (r *recSleep) total() time.Duration {
+	var t time.Duration
+	for _, d := range r.calls {
+		t += d
+	}
+	return t
+}
+
+func newClient(url string, r *recSleep) *Client {
+	return &Client{BaseURL: url, Name: "pergent-review-abc", Token: "tok", Sleep: r.sleep}
+}
+
+const bundleBody = `{"version":1,"args":["review","--x"],"env":{"A":"b"},"files":[{"path":"p/data","mode":420,"data":"aGk="}],"downloads":[{"url":"/runs/r1/graph","path":"g"}],"checkout":{"script":"git clone","env":{"K":"v"},"dir":"/w"}}`
+
+func TestBundleOK(t *testing.T) {
+	var path, auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, bundleBody)
+	}))
+	defer srv.Close()
+	b, err := newClient(srv.URL, &recSleep{}).Bundle(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/actors/pergent-review-abc/bundle" || auth != "Bearer tok" {
+		t.Fatalf("path=%q auth=%q", path, auth)
+	}
+	if b.Version != 1 || len(b.Args) != 2 || b.Env["A"] != "b" || len(b.Downloads) != 1 || b.Downloads[0].Path != "g" {
+		t.Fatalf("bundle: %+v", b)
+	}
+	if len(b.Files) != 1 || b.Files[0].Mode != 420 || string(b.Files[0].Data) != "hi" {
+		t.Fatalf("files: %+v", b.Files)
+	}
+	if b.Checkout == nil || b.Checkout.Dir != "/w" || b.Checkout.Env["K"] != "v" {
+		t.Fatalf("checkout: %+v", b.Checkout)
+	}
+}
+
+func TestBundleRetries409(t *testing.T) {
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&n, 1) <= 5 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		_, _ = io.WriteString(w, bundleBody)
+	}))
+	defer srv.Close()
+	rs := &recSleep{}
+	if _, err := newClient(srv.URL, rs).Bundle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rs.calls) != 5 {
+		t.Fatalf("sleep calls = %d", len(rs.calls))
+	}
+	for _, d := range rs.calls {
+		if d != 2*time.Second {
+			t.Fatalf("sleep %v", d)
+		}
+	}
+}
+
+func TestBundleGivesUpAfter60s(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer srv.Close()
+	rs := &recSleep{}
+	if _, err := newClient(srv.URL, rs).Bundle(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+	if rs.total() != 60*time.Second || len(rs.calls) != 30 {
+		t.Fatalf("total=%v calls=%d", rs.total(), len(rs.calls))
+	}
+}
+
+func TestBundleOtherStatusFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	rs := &recSleep{}
+	_, err := newClient(srv.URL, rs).Bundle(context.Background())
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if len(rs.calls) != 0 {
+		t.Fatalf("slept %d times", len(rs.calls))
+	}
+	if strings.Contains(err.Error(), "tok") {
+		t.Fatalf("token in error: %v", err)
+	}
+}
+
+func TestBundleVersion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"version":2}`)
+	}))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &recSleep{}).Bundle(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "version 2") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestBundleNoRedirect(t *testing.T) {
+	var other int32
+	o := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&other, 1)
+		_, _ = io.WriteString(w, bundleBody)
+	}))
+	defer o.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, o.URL+"/x", http.StatusFound)
+	}))
+	defer srv.Close()
+	if _, err := newClient(srv.URL, &recSleep{}).Bundle(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+	if atomic.LoadInt32(&other) != 0 {
+		t.Fatal("redirect was followed")
+	}
+}
+
+func TestDownload(t *testing.T) {
+	var path, auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, "graph")
+	}))
+	defer srv.Close()
+	got, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/runs/r1/graph", Path: "g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "graph" || path != "/runs/r1/graph" || auth != "Bearer tok" {
+		t.Fatalf("got=%q path=%q auth=%q", got, path, auth)
+	}
+}
+
+func TestPostStatus(t *testing.T) {
+	var path string
+	var body Status
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = io.WriteString(w, `{"wait_seconds":12}`)
+	}))
+	defer srv.Close()
+	s := Status{Step: StepExit, ExitCode: 3, LogTail: "tail"}
+	wait, err := newClient(srv.URL, &recSleep{}).PostStatus(context.Background(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wait != 12 || body != s || path != "/actors/pergent-review-abc/status" {
+		t.Fatalf("wait=%d body=%+v path=%q", wait, body, path)
+	}
+}
+
+func TestPostStatusRetries(t *testing.T) {
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&n, 1) <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, `{"wait_seconds":0}`)
+	}))
+	defer srv.Close()
+	rs := &recSleep{}
+	if _, err := newClient(srv.URL, rs).PostStatus(context.Background(), Status{Step: StepBundle}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rs.calls) != 2 || rs.calls[0] != 2*time.Second || rs.calls[1] != 4*time.Second {
+		t.Fatalf("sleeps = %v", rs.calls)
+	}
+}

@@ -1,0 +1,243 @@
+// Package actor is the HTTP client for "pergent actor-run": it fetches the
+// run bundle and downloads, and reports step status back to the server.
+package actor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Steps and the exit code used when setup fails.
+const (
+	StepBundle   = "bundle"
+	StepCheckout = "checkout"
+	StepExit     = "exit"
+	ExitSetup    = 70
+)
+
+const (
+	requestTimeout  = 30 * time.Second
+	bundleRetryWait = 2 * time.Second
+	bundleMaxWait   = 60 * time.Second
+	maxBody         = 64 << 20
+)
+
+// statusDelays are the waits before each retry of PostStatus.
+var statusDelays = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second}
+
+// Bundle is what the server hands the actor at start.
+type Bundle struct {
+	Version   int               `json:"version"`
+	Args      []string          `json:"args"`
+	Env       map[string]string `json:"env"`
+	Files     []File            `json:"files"`
+	Downloads []Download        `json:"downloads"`
+	Checkout  *Checkout         `json:"checkout"`
+}
+
+// File is written to disk by the actor. Data is base64 on the wire.
+type File struct {
+	Path string `json:"path"`
+	Mode uint32 `json:"mode"`
+	Data []byte `json:"data"`
+}
+
+// Download is a server path to fetch and store at Path.
+type Download struct {
+	URL  string `json:"url"`
+	Path string `json:"path"`
+}
+
+// Checkout is the script that prepares the work tree.
+type Checkout struct {
+	Script string            `json:"script"`
+	Env    map[string]string `json:"env"`
+	Dir    string            `json:"dir"`
+}
+
+// Status is one step report posted to the server.
+type Status struct {
+	Step     string `json:"step"`
+	ExitCode int    `json:"exit_code"`
+	LogTail  string `json:"log_tail"`
+}
+
+// Client talks to the server for one named actor. A nil HTTP is a client that
+// never follows redirects. A nil Sleep is time.Sleep. Every wait goes through
+// Sleep so callers can inject a recorder.
+type Client struct {
+	BaseURL, Name, Token string
+	HTTP                 *http.Client
+	Sleep                func(time.Duration)
+}
+
+// noRedirect never follows redirects: a followed redirect would send the token
+// to another host.
+var noRedirect = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return noRedirect
+}
+
+func (c *Client) sleep(d time.Duration) {
+	if c.Sleep != nil {
+		c.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+func (c *Client) endpoint(suffix string) string {
+	return strings.TrimRight(c.BaseURL, "/") + "/actors/" + url.PathEscape(c.Name) + suffix
+}
+
+// do makes one request and returns the status and body. The error never holds
+// the token or the request URL.
+func (c *Client) do(ctx context.Context, method, target string, body []byte) (int, []byte, error) {
+	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(rctx, method, target, rd)
+	if err != nil {
+		return 0, nil, errors.New("invalid request URL")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("request failed: %s", scrub(err, c.Token))
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read response: %s", scrub(err, c.Token))
+	}
+	return resp.StatusCode, data, nil
+}
+
+// Bundle fetches the run bundle. A 409 means the bundle is not ready, so it is
+// retried every 2 s until 60 s of waiting have passed. Any other non-200 fails.
+func (c *Client) Bundle(ctx context.Context) (Bundle, error) {
+	var waited time.Duration
+	for {
+		code, data, err := c.do(ctx, http.MethodGet, c.endpoint("/bundle"), nil)
+		if err != nil {
+			return Bundle{}, err
+		}
+		switch {
+		case code == http.StatusOK:
+			var b Bundle
+			if err := json.Unmarshal(data, &b); err != nil {
+				return Bundle{}, errors.New("bundle: invalid JSON")
+			}
+			if b.Version != 1 {
+				return Bundle{}, fmt.Errorf("bundle: unsupported version %d", b.Version)
+			}
+			return b, nil
+		case code == http.StatusConflict:
+			if waited >= bundleMaxWait {
+				return Bundle{}, fmt.Errorf("bundle: not ready after %s", bundleMaxWait)
+			}
+			if err := ctx.Err(); err != nil {
+				return Bundle{}, err
+			}
+			c.sleep(bundleRetryWait)
+			waited += bundleRetryWait
+		default:
+			return Bundle{}, fmt.Errorf("bundle: server replied %d", code)
+		}
+	}
+}
+
+// Download fetches one bundle download. d.URL is a path on the server; the
+// token is only ever sent to BaseURL.
+func (c *Client) Download(ctx context.Context, d Download) ([]byte, error) {
+	if !strings.HasPrefix(d.URL, "/") || strings.HasPrefix(d.URL, "//") {
+		return nil, errors.New("download: URL must be a server path")
+	}
+	code, data, err := c.do(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+d.URL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("download: server replied %d", code)
+	}
+	return data, nil
+}
+
+// PostStatus reports a step and returns how many seconds the server asks the
+// actor to wait before it exits. It retries 429, 5xx and network errors after
+// 2 s, 4 s and 8 s.
+func (c *Client) PostStatus(ctx context.Context, s Status) (waitSeconds int, err error) {
+	body, err := json.Marshal(s)
+	if err != nil {
+		return 0, err
+	}
+	var last error
+	for attempt := 0; ; attempt++ {
+		retry, wait, err := c.postOnce(ctx, body)
+		if err == nil {
+			return wait, nil
+		}
+		last = err
+		if !retry || attempt >= len(statusDelays) || ctx.Err() != nil {
+			return 0, last
+		}
+		c.sleep(statusDelays[attempt])
+	}
+}
+
+func (c *Client) postOnce(ctx context.Context, body []byte) (retry bool, wait int, err error) {
+	code, data, err := c.do(ctx, http.MethodPost, c.endpoint("/status"), body)
+	if err != nil {
+		return true, 0, err
+	}
+	switch {
+	case code >= 200 && code < 300:
+		var r struct {
+			WaitSeconds int `json:"wait_seconds"`
+		}
+		if len(bytes.TrimSpace(data)) > 0 {
+			if err := json.Unmarshal(data, &r); err != nil {
+				return false, 0, errors.New("status: invalid JSON reply")
+			}
+		}
+		return false, r.WaitSeconds, nil
+	case code == http.StatusTooManyRequests || code >= 500:
+		return true, 0, fmt.Errorf("status: server replied %d", code)
+	default:
+		return false, 0, fmt.Errorf("status: server replied %d", code)
+	}
+}
+
+// scrub returns the error text without the request URL and without the token.
+func scrub(err error, token string) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	msg := err.Error()
+	if token != "" {
+		msg = strings.ReplaceAll(msg, token, "[redacted]")
+	}
+	return msg
+}
