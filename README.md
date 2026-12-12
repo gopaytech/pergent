@@ -18,6 +18,7 @@
     <a href="#-usage">Quick start</a> ·
     <a href="docs/concepts/skills.md">Skills</a> ·
     <a href="docs/concepts/agent-mode.md">Agent mode</a> ·
+    <a href="docs/concepts/actor-run.md">Actor run</a> ·
     <a href="docs/agent-result-schema.md">Result schema</a>
   </p>
 </div>
@@ -190,6 +191,7 @@ See [Code graph](docs/concepts/code-graph.md).
 | [When a review fails](docs/concepts/failed-reviews.md) | What a failed run means, and when CI goes red |
 | [Agent sandbox](docs/concepts/sandbox.md) | What the review agent can and can't do |
 | [Agent mode](docs/concepts/agent-mode.md) | `pergent agent`, for running pergent from another service |
+| [Actor run](docs/concepts/actor-run.md) | `pergent actor-run`, for running a pergent.sh review or scan in an Agent Substrate actor |
 | [Multi review](docs/concepts/multi-review.md) | 1 to 5 reviewers review one change, and `pergent agent --multi-review` merges them with one judge |
 | [Security scan](docs/concepts/security-scan.md) | `pergent scan`: one security audit of a whole repository, sent as SARIF in an envelope |
 | [How it differs from pr-agent](docs/concepts/comparison.md) | The comparison |
