@@ -194,3 +194,42 @@ func TestPostStatusRetries(t *testing.T) {
 		t.Fatalf("sleeps = %v", rs.calls)
 	}
 }
+
+func TestDownloadAbsoluteSameOrigin(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "graph")
+	}))
+	defer srv.Close()
+	got, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: srv.URL + "/runs/r1/graph"})
+	if err != nil || string(got) != "graph" {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+}
+
+func TestDownloadRefusesOtherOrigin(t *testing.T) {
+	var hits int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer srv.Close()
+	c := newClient(srv.URL, &recSleep{})
+	for _, u := range []string{
+		other.URL + "/x",
+		"//" + strings.TrimPrefix(other.URL, "http://") + "/x",
+		"https://" + strings.TrimPrefix(srv.URL, "http://") + "/x",
+		strings.Replace(srv.URL, "http://", "http://u:p@", 1) + "/x",
+		"ftp://example.com/x",
+		"relative/x",
+	} {
+		if _, err := c.Download(context.Background(), Download{URL: u}); err == nil {
+			t.Errorf("%q: want error", u)
+		}
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatal("a request was sent")
+	}
+}

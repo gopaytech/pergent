@@ -168,13 +168,34 @@ func (c *Client) Bundle(ctx context.Context) (Bundle, error) {
 	}
 }
 
-// Download fetches one bundle download. d.URL is a path on the server; the
-// token is only ever sent to BaseURL.
-func (c *Client) Download(ctx context.Context, d Download) ([]byte, error) {
-	if !strings.HasPrefix(d.URL, "/") || strings.HasPrefix(d.URL, "//") {
-		return nil, errors.New("download: URL must be a server path")
+// downloadURL resolves d.URL against BaseURL. It accepts a path starting with
+// a single "/" or an absolute http(s) URL with the same scheme and host (with
+// port) as BaseURL. Anything else is refused so the token never leaves the
+// server origin.
+func (c *Client) downloadURL(raw string) (string, error) {
+	base, err := url.Parse(c.BaseURL)
+	if err != nil || base.Host == "" {
+		return "", errors.New("download: invalid base URL")
 	}
-	code, data, err := c.do(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+d.URL, nil)
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		return strings.TrimRight(c.BaseURL, "/") + raw, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Host == "" ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		!strings.EqualFold(u.Scheme, base.Scheme) || !strings.EqualFold(u.Host, base.Host) {
+		return "", errors.New("download: URL is not on the server origin")
+	}
+	return u.String(), nil
+}
+
+// Download fetches one bundle download from the server origin.
+func (c *Client) Download(ctx context.Context, d Download) ([]byte, error) {
+	target, err := c.downloadURL(d.URL)
+	if err != nil {
+		return nil, err
+	}
+	code, data, err := c.do(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}
