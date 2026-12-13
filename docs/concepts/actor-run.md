@@ -25,7 +25,7 @@ The process environment wins over the bundle `env`. A variable that is already s
 
 | Call | Body | Answer |
 |---|---|---|
-| `GET {base}/actors/{name}/bundle` | none | JSON with `version: 1`, `args`, `env`, `files[{path, mode, data}]` (data is base64), `downloads[{url, path}]` and `checkout{script, env, dir}` or `null` |
+| `GET {base}/actors/{name}/bundle` | none | JSON with `version: 1`, `args`, `env`, `files[{path, mode, data}]` (data is base64), `downloads[{url, path, optional}]` and `checkout{script, env, dir}` or `null` |
 | `POST {base}/actors/{name}/status` | `{step, exit_code, log_tail}` | `{wait_seconds}` |
 
 - The bundle call answers 409 while the bundle is not ready. `actor-run` tries again every 2 seconds, for up to 60 seconds.
@@ -33,9 +33,18 @@ The process environment wins over the bundle `env`. A variable that is already s
 - `step` is `bundle`, `checkout` or `exit`.
 - `log_tail` is the last 32768 bytes of that step's output.
 - A download `url` is a path on the server, or a full URL with the same scheme, host and port. Any other address is refused, so the token never leaves the server.
+- A download is tried 3 times in all on a network error, 429 or 5xx, with a short wait between tries. Any other answer, such as 401 or a plain 404, ends the run with 70.
+- A 404 with the response header `Pergent-Result: none` means the result does not exist, for example a reviewer with no result. `actor-run` writes no file and goes on. This holds with or without `optional`.
+- With `"optional": true`, any other failure of that download is logged and skipped, and the run goes on. This includes a refused URL and a body over 64 MiB. The log shows the file path, not the URL and not the token. The origin check is the same as for any download.
 - A status post that fails never changes the exit code. It is tried again 3 times, then logged.
 - One exception: if the `checkout` status is not delivered, the run ends with 70 and the agent never runs. The server removes the git credential only when it gets this status.
 - A response body over 64 MiB is an error.
+
+## Security scan
+
+`pergent scan --source-url` needs an existing empty folder at `/work/repo`, and the caller sets `TMPDIR=/work`. A Kubernetes Job mounts a volume there. An actor has no mount, so the `security` image makes the folder.
+
+`pergent scan` reads the skill's manifest, entry file and `report-schema.json` once, before the model starts. It never reads them again, because an actor runs as root and the model may change the skill folder.
 
 ## Exit codes
 
