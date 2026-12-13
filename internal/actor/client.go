@@ -27,7 +27,25 @@ const (
 	requestTimeout  = 30 * time.Second
 	bundleRetryWait = 2 * time.Second
 	bundleMaxWait   = 60 * time.Second
+	// downloadTries is the number of tries for one download, the first included.
+	downloadTries = 3
 )
+
+// noneHeader and noneValue mark a 404 that means "this result does not exist".
+const (
+	noneHeader = "Pergent-Result"
+	noneValue  = "none"
+)
+
+// ErrNoResult is returned by Download for a 404 with the header
+// "Pergent-Result: none". The caller writes no file and goes on.
+var ErrNoResult = errors.New("download: server has no result for this path")
+
+// downloadDelays are the waits before the 2nd and the 3rd try of a download.
+var downloadDelays = []time.Duration{1 * time.Second, 2 * time.Second}
+
+// transientError marks a failure that is worth another try.
+type transientError struct{ error }
 
 // maxBody is the largest response body the client reads.
 var maxBody int64 = 64 << 20
@@ -56,6 +74,8 @@ type File struct {
 type Download struct {
 	URL  string `json:"url"`
 	Path string `json:"path"`
+	// Optional means a failed download is logged and skipped, not fatal.
+	Optional bool `json:"optional"`
 }
 
 // Checkout is the script that prepares the work tree.
@@ -106,9 +126,10 @@ func (c *Client) endpoint(suffix string) string {
 	return strings.TrimRight(c.BaseURL, "/") + "/actors/" + url.PathEscape(c.Name) + suffix
 }
 
-// do makes one request and returns the status and body. The error never holds
-// the token or the request URL.
-func (c *Client) do(ctx context.Context, method, target string, body []byte) (int, []byte, error) {
+// do makes one request and returns the status, the response headers and the
+// body. The error never holds the token or the request URL. A network error
+// or a failed body read is a transientError.
+func (c *Client) do(ctx context.Context, method, target string, body []byte) (int, http.Header, []byte, error) {
 	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
@@ -118,7 +139,7 @@ func (c *Client) do(ctx context.Context, method, target string, body []byte) (in
 	}
 	req, err := http.NewRequestWithContext(rctx, method, target, rd)
 	if err != nil {
-		return 0, nil, errors.New("invalid request URL")
+		return 0, nil, nil, errors.New("invalid request URL")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	if body != nil {
@@ -126,17 +147,17 @@ func (c *Client) do(ctx context.Context, method, target string, body []byte) (in
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("request failed: %s", scrub(err, c.Token))
+		return 0, nil, nil, transientError{fmt.Errorf("request failed: %s", scrub(err, c.Token))}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return 0, nil, fmt.Errorf("read response: %s", scrub(err, c.Token))
+		return 0, nil, nil, transientError{fmt.Errorf("read response: %s", scrub(err, c.Token))}
 	}
 	if int64(len(data)) > maxBody {
-		return 0, nil, errors.New("response over 64 MiB")
+		return 0, nil, nil, errors.New("response over 64 MiB")
 	}
-	return resp.StatusCode, data, nil
+	return resp.StatusCode, resp.Header, data, nil
 }
 
 // Bundle fetches the run bundle. A 409 means the bundle is not ready, so it is
@@ -144,7 +165,7 @@ func (c *Client) do(ctx context.Context, method, target string, body []byte) (in
 func (c *Client) Bundle(ctx context.Context) (Bundle, error) {
 	var waited time.Duration
 	for {
-		code, data, err := c.do(ctx, http.MethodGet, c.endpoint("/bundle"), nil)
+		code, _, data, err := c.do(ctx, http.MethodGet, c.endpoint("/bundle"), nil)
 		if err != nil {
 			return Bundle{}, err
 		}
@@ -194,20 +215,43 @@ func (c *Client) downloadURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-// Download fetches one bundle download from the server origin.
+// Download fetches one bundle download from the server origin. It tries up to
+// 3 times in all on a network error, 429 or 5xx, and waits through Sleep. A 404
+// with the header "Pergent-Result: none" returns ErrNoResult. Any other
+// failure returns an error that holds no token and no URL.
 func (c *Client) Download(ctx context.Context, d Download) ([]byte, error) {
 	target, err := c.downloadURL(d.URL)
 	if err != nil {
 		return nil, err
 	}
-	code, data, err := c.do(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return nil, err
+	var last error
+	for attempt := 0; attempt < downloadTries; attempt++ {
+		if attempt > 0 {
+			if ctx.Err() != nil {
+				return nil, last
+			}
+			c.sleep(downloadDelays[attempt-1])
+		}
+		code, hdr, data, err := c.do(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			last = err
+			if errors.As(err, new(transientError)) {
+				continue
+			}
+			return nil, err
+		}
+		switch {
+		case code == http.StatusOK:
+			return data, nil
+		case code == http.StatusNotFound && hdr.Get(noneHeader) == noneValue:
+			return nil, ErrNoResult
+		case code == http.StatusTooManyRequests || code >= 500:
+			last = fmt.Errorf("download: server replied %d", code)
+		default:
+			return nil, fmt.Errorf("download: server replied %d", code)
+		}
 	}
-	if code != http.StatusOK {
-		return nil, fmt.Errorf("download: server replied %d", code)
-	}
-	return data, nil
+	return nil, last
 }
 
 // PostStatus reports a step and returns how many seconds the server asks the
@@ -233,7 +277,7 @@ func (c *Client) PostStatus(ctx context.Context, s Status) (waitSeconds int, err
 }
 
 func (c *Client) postOnce(ctx context.Context, body []byte) (retry bool, wait int, err error) {
-	code, data, err := c.do(ctx, http.MethodPost, c.endpoint("/status"), body)
+	code, _, data, err := c.do(ctx, http.MethodPost, c.endpoint("/status"), body)
 	if err != nil {
 		return true, 0, err
 	}

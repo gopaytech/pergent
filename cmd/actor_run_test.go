@@ -31,6 +31,8 @@ type fakeServer struct {
 	exe          string
 	defaultName  string
 	stderrW      io.Writer
+	// dl answers any other path, such as a download. Nil means 404.
+	dl func(w http.ResponseWriter, r *http.Request)
 }
 
 func newFakeServer(t *testing.T, bundle map[string]any) *fakeServer {
@@ -70,6 +72,10 @@ func newFakeServer(t *testing.T, bundle map[string]any) *fakeServer {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]int{"wait_seconds": f.waitSeconds})
 		default:
+			if f.dl != nil {
+				f.dl(w, r)
+				return
+			}
 			w.WriteHeader(404)
 		}
 	}))
@@ -427,5 +433,125 @@ func TestActorRunCheckoutEnvIsProcessEnv(t *testing.T) {
 	got, _ := os.ReadFile(out)
 	if string(got) != "|p" {
 		t.Errorf("checkout env = %q", got)
+	}
+}
+
+// dlBundle is a bundle with the given downloads and an inner script that
+// prints "ran" so a test can see that the agent started.
+func dlBundle(downloads ...map[string]any) map[string]any {
+	return map[string]any{"version": 1, "args": []string{"-c", "echo ran"}, "downloads": downloads}
+}
+
+func TestActorRunDownloadNoResultGoesOn(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeServer(t, dlBundle(map[string]any{"url": "/runs/r/rev", "path": filepath.Join(dir, "rev.json")}))
+	f.dl = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Pergent-Result", "none")
+		w.WriteHeader(404)
+	}
+	code, stderr := f.run(t, "tok", nil)
+	if code != 0 {
+		t.Fatalf("code = %d, stderr = %s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rev.json")); err == nil {
+		t.Fatal("a file was written for a no-result download")
+	}
+}
+
+func TestActorRunDownload404WithoutHeaderFails(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeServer(t, dlBundle(map[string]any{"url": "/runs/r/rev", "path": filepath.Join(dir, "rev.json")}))
+	code, _ := f.run(t, "tok", nil)
+	if code != 70 {
+		t.Fatalf("code = %d, want 70", code)
+	}
+	if step, c, _ := f.post(0); step != "bundle" || c != 70 {
+		t.Fatalf("status = %s %d", step, c)
+	}
+}
+
+func TestActorRunDownloadRetriesThenWrites(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeServer(t, dlBundle(map[string]any{"url": "/runs/r/rev", "path": filepath.Join(dir, "rev.json")}))
+	n := 0
+	f.dl = func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n < 3 {
+			w.WriteHeader(503)
+			return
+		}
+		_, _ = io.WriteString(w, "result")
+	}
+	if code, stderr := f.run(t, "tok", nil); code != 0 {
+		t.Fatalf("code = %d, stderr = %s", code, stderr)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "rev.json"))
+	if string(got) != "result" || n != 3 || len(f.sleeps) != 2 {
+		t.Fatalf("got=%q tries=%d sleeps=%v", got, n, f.sleeps)
+	}
+}
+
+func TestActorRunDownloadNotOptionalFailsAfterRetries(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeServer(t, dlBundle(map[string]any{"url": "/runs/r/rev", "path": filepath.Join(dir, "rev.json")}))
+	n := 0
+	f.dl = func(w http.ResponseWriter, r *http.Request) { n++; w.WriteHeader(500) }
+	if code, _ := f.run(t, "tok", nil); code != 70 {
+		t.Fatalf("code = %d, want 70", code)
+	}
+	if n != 3 {
+		t.Fatalf("tries = %d, want 3", n)
+	}
+}
+
+func TestActorRunOptionalDownloadFailureIsSkipped(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.json")
+	cases := map[string]string{
+		"server error": "/runs/r/graph",
+		"refused url":  "https://other.example.com/runs/r/graph",
+		"relative url": "no-slash",
+	}
+	for name, u := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeServer(t, dlBundle(
+				map[string]any{"url": u, "path": filepath.Join(dir, "graph.json"), "optional": true},
+				map[string]any{"url": "/runs/r/good", "path": good},
+			))
+			f.dl = func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/runs/r/good" {
+					_, _ = io.WriteString(w, "ok")
+					return
+				}
+				w.WriteHeader(500)
+			}
+			code, stderr := f.run(t, "secret-token", nil)
+			if code != 0 {
+				t.Fatalf("code = %d, stderr = %s", code, stderr)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "graph.json")); err == nil {
+				t.Fatal("a file was written")
+			}
+			if b, _ := os.ReadFile(good); string(b) != "ok" {
+				t.Fatalf("the next download was not written: %q", b)
+			}
+			if !strings.Contains(stderr, "skipped") || strings.Contains(stderr, "secret-token") || strings.Contains(stderr, "other.example.com") || strings.Contains(stderr, f.srv.URL) {
+				t.Fatalf("stderr = %s", stderr)
+			}
+		})
+	}
+}
+
+func TestActorRunOptionalDownloadNeverSendsTokenToOtherHost(t *testing.T) {
+	var hits int
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer other.Close()
+	dir := t.TempDir()
+	f := newFakeServer(t, dlBundle(map[string]any{"url": other.URL + "/graph", "path": filepath.Join(dir, "g"), "optional": true}))
+	if code, stderr := f.run(t, "tok", nil); code != 0 {
+		t.Fatalf("code = %d, stderr = %s", code, stderr)
+	}
+	if hits != 0 {
+		t.Fatal("the other host got a request")
 	}
 }

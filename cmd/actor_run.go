@@ -152,7 +152,15 @@ func runActorRun(ctx context.Context, args []string, d actorRunDeps) int {
 	}
 	for _, dl := range b.Downloads {
 		data, err := client.Download(ctx, dl)
+		if errors.Is(err, actor.ErrNoResult) {
+			logf("no result for %s; going on", dl.Path)
+			continue
+		}
 		if err != nil {
+			if dl.Optional {
+				logf("optional download for %s skipped: %v", dl.Path, err)
+				continue
+			}
 			return setupFail(err)
 		}
 		if err := actor.WriteFiles([]actor.File{{Path: dl.Path, Data: data}}); err != nil {

@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -288,5 +289,104 @@ func TestDownloadRefusesOtherOrigin(t *testing.T) {
 	}
 	if atomic.LoadInt32(&hits) != 0 {
 		t.Fatal("a request was sent")
+	}
+}
+
+func TestDownloadRetriesOn5xxAnd429(t *testing.T) {
+	for _, bad := range []int{500, 503, 429} {
+		n := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n++
+			if n < 3 {
+				w.WriteHeader(bad)
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		}))
+		rs := &recSleep{}
+		got, err := newClient(srv.URL, rs).Download(context.Background(), Download{URL: "/x"})
+		srv.Close()
+		if err != nil || string(got) != "ok" || n != 3 || len(rs.calls) != 2 {
+			t.Fatalf("code %d: got=%q err=%v tries=%d sleeps=%v", bad, got, err, n, rs.calls)
+		}
+	}
+}
+
+func TestDownloadGivesUpAfter3Tries(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { n++; w.WriteHeader(502) }))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x"})
+	if err == nil || n != 3 {
+		t.Fatalf("err=%v tries=%d", err, n)
+	}
+}
+
+func TestDownloadRetriesNetworkError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL
+	srv.Close()
+	rs := &recSleep{}
+	_, err := newClient(url, rs).Download(context.Background(), Download{URL: "/x"})
+	if err == nil || len(rs.calls) != 2 {
+		t.Fatalf("err=%v sleeps=%v", err, rs.calls)
+	}
+	if strings.Contains(err.Error(), url) || strings.Contains(err.Error(), "tok") && strings.Contains(err.Error(), "Bearer") {
+		t.Fatalf("error leaks: %v", err)
+	}
+}
+
+func TestDownloadNoRetryOn4xx(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		hdr  string
+	}{{404, ""}, {404, "other"}, {401, ""}, {403, ""}} {
+		n := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n++
+			if tc.hdr != "" {
+				w.Header().Set("Pergent-Result", tc.hdr)
+			}
+			w.WriteHeader(tc.code)
+		}))
+		_, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x"})
+		srv.Close()
+		if err == nil || errors.Is(err, ErrNoResult) || n != 1 {
+			t.Fatalf("%+v: err=%v tries=%d", tc, err, n)
+		}
+	}
+}
+
+func TestDownloadNoResult(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		w.Header().Set("Pergent-Result", "none")
+		w.WriteHeader(404)
+	}))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x"})
+	if !errors.Is(err, ErrNoResult) || n != 1 {
+		t.Fatalf("err=%v tries=%d", err, n)
+	}
+}
+
+func TestDownloadBodyOverLimitIsNotRetried(t *testing.T) {
+	old := maxBody
+	maxBody = 3
+	defer func() { maxBody = old }()
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { n++; _, _ = io.WriteString(w, "toolong") }))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x"})
+	if err == nil || n != 1 {
+		t.Fatalf("err=%v tries=%d", err, n)
+	}
+}
+
+func TestDownloadOptionalFieldDecodes(t *testing.T) {
+	var d Download
+	if err := json.Unmarshal([]byte(`{"url":"/a","path":"/b","optional":true}`), &d); err != nil || !d.Optional {
+		t.Fatalf("d=%+v err=%v", d, err)
 	}
 }
