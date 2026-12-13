@@ -419,3 +419,67 @@ func TestDownloadRedirectNeverSendsTokenElsewhere(t *testing.T) {
 		t.Fatalf("got=%q err=%v other saw auth %q", got, err, gotAuth)
 	}
 }
+
+// bundleServer answers the bundle GET with the given codes in order. A 200
+// sends bundleBody.
+func bundleServer(t *testing.T, codes ...int) (*httptest.Server, *int) {
+	t.Helper()
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code := codes[min(n, len(codes)-1)]
+		n++
+		w.WriteHeader(code)
+		if code == 200 {
+			_, _ = io.WriteString(w, bundleBody)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &n
+}
+
+func TestBundleRetriesTransientErrors(t *testing.T) {
+	for _, bad := range []int{503, 500, 429} {
+		srv, n := bundleServer(t, bad, 200)
+		rs := &recSleep{}
+		if _, err := newClient(srv.URL, rs).Bundle(context.Background()); err != nil || *n != 2 || len(rs.calls) != 1 {
+			t.Fatalf("code %d: err=%v tries=%d sleeps=%v", bad, err, *n, rs.calls)
+		}
+	}
+}
+
+func TestBundleGivesUpAfter3Tries(t *testing.T) {
+	srv, n := bundleServer(t, 503)
+	rs := &recSleep{}
+	_, err := newClient(srv.URL, rs).Bundle(context.Background())
+	if err == nil || *n != 3 || len(rs.calls) != 2 {
+		t.Fatalf("err=%v tries=%d sleeps=%v", err, *n, rs.calls)
+	}
+}
+
+func TestBundleRetriesNetworkError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL
+	srv.Close()
+	rs := &recSleep{}
+	if _, err := newClient(url, rs).Bundle(context.Background()); err == nil || len(rs.calls) != 2 {
+		t.Fatalf("err=%v sleeps=%v", err, rs.calls)
+	}
+}
+
+func TestBundleConflictAndErrorCountedApart(t *testing.T) {
+	srv, n := bundleServer(t, 409, 503, 409, 200)
+	rs := &recSleep{}
+	if _, err := newClient(srv.URL, rs).Bundle(context.Background()); err != nil || *n != 4 || len(rs.calls) != 3 {
+		t.Fatalf("err=%v tries=%d sleeps=%v", err, *n, rs.calls)
+	}
+}
+
+func TestBundleOtherCodesEndAtOnce(t *testing.T) {
+	for _, bad := range []int{401, 404, 410} {
+		srv, n := bundleServer(t, bad, 200)
+		rs := &recSleep{}
+		if _, err := newClient(srv.URL, rs).Bundle(context.Background()); err == nil || *n != 1 || len(rs.calls) != 0 {
+			t.Fatalf("code %d: err=%v tries=%d sleeps=%v", bad, err, *n, rs.calls)
+		}
+	}
+}

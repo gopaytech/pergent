@@ -29,7 +29,8 @@ The process environment wins over the bundle `env`. A variable that is already s
 | `POST {base}/actors/{name}/status` | `{step, exit_code, log_tail}` | `{wait_seconds}` |
 
 - The bundle call answers 409 while the bundle is not ready. `actor-run` tries again every 2 seconds, for up to 60 seconds.
-- Any other answer than 200, or a `version` other than 1, ends the run.
+- A network error, 429 or 5xx on the bundle call is tried 3 times in all, with short waits. This is counted apart from the 409 wait.
+- Any other answer than 200, or a `version` other than 1, ends the run at once.
 - `step` is `bundle`, `checkout` or `exit`.
 - `log_tail` is the last 32768 bytes of that step's output.
 - A download `url` is a path on the server, or a full URL with the same scheme, host and port. Any other address is refused, so the token never leaves the server.

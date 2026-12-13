@@ -160,12 +160,35 @@ func (c *Client) do(ctx context.Context, method, target string, body []byte) (in
 	return resp.StatusCode, resp.Header, data, nil
 }
 
+// retryable reports whether a failed request is worth another try: a network
+// error, a failed body read, 429 or 5xx.
+func retryable(code int, err error) bool {
+	if err != nil {
+		return errors.As(err, new(transientError))
+	}
+	return code == http.StatusTooManyRequests || code >= 500
+}
+
 // Bundle fetches the run bundle. A 409 means the bundle is not ready, so it is
-// retried every 2 s until 60 s of waiting have passed. Any other non-200 fails.
+// retried every 2 s until 60 s of waiting have passed. A network error, 429 or
+// 5xx is tried 3 times in all, with the waits of a download, counted apart from
+// the 409 wait. Any other non-200 fails at once.
 func (c *Client) Bundle(ctx context.Context) (Bundle, error) {
 	var waited time.Duration
+	failures := 0
 	for {
 		code, _, data, err := c.do(ctx, http.MethodGet, c.endpoint("/bundle"), nil)
+		if retryable(code, err) {
+			if err == nil {
+				err = fmt.Errorf("bundle: server replied %d", code)
+			}
+			if failures >= downloadTries-1 || ctx.Err() != nil {
+				return Bundle{}, err
+			}
+			c.sleep(downloadDelays[failures])
+			failures++
+			continue
+		}
 		if err != nil {
 			return Bundle{}, err
 		}
