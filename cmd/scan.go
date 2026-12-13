@@ -49,9 +49,6 @@ const (
 	maxScanSubSteps    = 300
 	// maxEntryBytes caps the skill's entry file, the agent prompt.
 	maxEntryBytes = 1 << 20
-	// maxSkillSchema caps the skill's report-schema.json, as the converter does.
-	maxSkillSchema  = 1 << 20
-	skillSchemaFile = "report-schema.json"
 	// statsInterval is how often the usage is read while opencode runs.
 	statsInterval = 30 * time.Second
 )
@@ -365,7 +362,7 @@ func (s *scanner) scan(ctx context.Context) int {
 	if done {
 		return code
 	}
-	m, entry, err := loadScanSkill(in.skillDir)
+	m, entry, schema, err := loadScanSkill(in.skillDir)
 	if err != nil {
 		return s.setupFailed(causeSkill, err.Error())
 	}
@@ -411,7 +408,7 @@ func (s *scanner) scan(ctx context.Context) int {
 	if len(in.categories) > 0 {
 		s.logger.Printf("scan: scoped run of %d categories: %s", len(in.categories), strings.Join(in.categories, ","))
 	}
-	pr := s.writePrior(m, filepath.Join(work, "prior"))
+	pr := s.writePrior(m, schema, filepath.Join(work, "prior"))
 	dataDir, err := runner.NewDataDir()
 	if err != nil {
 		return s.setupFailed(causeWork, err.Error())
@@ -456,7 +453,7 @@ func (s *scanner) scan(ctx context.Context) int {
 		Stop:          stop,
 		FailKind:      kind,
 		OutputLimited: res.Cause != nil && res.Cause.OutputLimited(),
-		Out:           scan.Convert(m, in.skillDir, outDir),
+		Out:           scan.Convert(m, schema, outDir),
 		State:         scan.ReadState(m, outDir),
 		Usage:         scan.UsageFrom(stats, source, stream),
 		Manifest:      m,
@@ -594,27 +591,26 @@ func (s *scanner) trustedOutside(root string) string {
 // and its entry file, the agent prompt: the manifest passes, the entry is a
 // regular file (read without following a link, at most maxEntryBytes), and
 // a cloudflare-findings skill's report-schema.json compiles, since the
-// converter fails every scan without it.
-func loadScanSkill(dir string) (scan.Manifest, []byte, error) {
+// converter fails every scan without it. It returns that compiled schema
+// (nil for another format). A scan reads the skill folder here and never
+// again: the model may have a shell, and the folder may not stay as it was.
+func loadScanSkill(dir string) (scan.Manifest, []byte, *jsonschema.Schema, error) {
 	m, err := scan.LoadManifest(dir)
 	if err != nil {
-		return scan.Manifest{}, nil, err
+		return scan.Manifest{}, nil, nil, err
 	}
 	// ReadOutFile opens without following a link or blocking on a FIFO.
 	entry, err := scan.ReadOutFile(dir, m.Entry, maxEntryBytes)
 	if err != nil {
-		return scan.Manifest{}, nil, fmt.Errorf("entry: %w", err)
+		return scan.Manifest{}, nil, nil, fmt.Errorf("entry: %w", err)
 	}
+	var schema *jsonschema.Schema
 	if m.Output.Format == scan.FormatCloudflare {
-		data, err := scan.ReadOutFile(dir, skillSchemaFile, maxSkillSchema)
-		if err != nil {
-			return scan.Manifest{}, nil, fmt.Errorf("%s: %w", skillSchemaFile, err)
-		}
-		if _, err := jsonschema.Compile(data); err != nil {
-			return scan.Manifest{}, nil, fmt.Errorf("%s: %w", skillSchemaFile, err)
+		if schema, err = scan.LoadSchema(dir); err != nil {
+			return scan.Manifest{}, nil, nil, err
 		}
 	}
-	return m, entry, nil
+	return m, entry, schema, nil
 }
 
 // checkSkillCommand is `pergent scan --check-skill <dir>`, the image's build
@@ -651,7 +647,7 @@ func checkSkillCommand(args []string, d scanDeps) int {
 // converter agree on pergent's sample record (scan.CheckSample), LICENSE is
 // a regular file, and the embedded SARIF schema compiles.
 func checkSkill(dir string) error {
-	m, _, err := loadScanSkill(dir)
+	m, _, _, err := loadScanSkill(dir)
 	if err != nil {
 		return err
 	}
@@ -682,7 +678,7 @@ func checkSkill(dir string) error {
 // writePrior reads --prior and writes the folder the skill reads. Any
 // failure is a warning: the scan runs with no prior. It returns the run
 // folder and the changed-files path, each "" when there is none.
-func (s *scanner) writePrior(m scan.Manifest, dir string) scan.PriorRun {
+func (s *scanner) writePrior(m scan.Manifest, schema *jsonschema.Schema, dir string) scan.PriorRun {
 	if s.in.priorPath == "" {
 		return scan.PriorRun{}
 	}
@@ -691,7 +687,7 @@ func (s *scanner) writePrior(m scan.Manifest, dir string) scan.PriorRun {
 		s.logger.Printf("warning: prior: %s; the scan runs with no prior", redact.String(err.Error()))
 		return scan.PriorRun{}
 	}
-	pr, err := scan.WritePrior(p, m, s.in.skillDir, dir)
+	pr, err := scan.WritePrior(p, m, schema, dir)
 	if err != nil {
 		os.RemoveAll(dir)
 		s.logger.Printf("warning: prior: writing it: %s; the scan runs with no prior", redact.String(err.Error()))
