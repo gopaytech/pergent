@@ -52,7 +52,7 @@ The process environment wins over the bundle `env`. A variable that is already s
 |---|---|
 | the inner code | The exit code of `pergent agent` or `pergent scan`, or of the checkout script when it fails. |
 | 2 | Usage error: a bad flag, a bad or missing name file, or no `PERGENT_RESULT_TOKEN`. Nothing is posted. |
-| 70 | Setup failed. If the bundle cannot be fetched, a path is not allowed, a file cannot be written, the checkout script cannot start, or the args are not `agent` or `scan`, the `bundle` status is posted with code 70. If the inner command cannot start, the `exit` status is posted with code 70. |
+| 70 | Setup failed. If the bundle cannot be fetched, a path is not allowed, a required download fails, a file cannot be written (also for an optional download), the checkout script cannot start, or the args are not `agent` or `scan`, the `bundle` status is posted with code 70. If the inner command cannot start, the `exit` status is posted with code 70. |
 | 1 | The inner command or the checkout script was stopped by a signal. The status carries the real negative code. |
 
 ## Secrets

@@ -3,12 +3,12 @@ package scan
 import (
 	"encoding/json"
 	"errors"
-	"github.com/gopaytech/pergent/internal/jsonschema"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 
+	"github.com/gopaytech/pergent/internal/jsonschema"
 	"github.com/gopaytech/pergent/internal/sarif"
 )
 
@@ -300,33 +300,34 @@ func TestConvertSARIFFormat(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "out.sarif"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := Convert(m, schemaOf(t, dir), dir)
+	c := Convert(m, nil, dir)
 	if !c.Valid || len(c.Results) != 1 || len(c.Rules) != 1 || c.RunStatus != "complete" {
 		t.Errorf("good: %+v", c)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "out.sarif"), []byte(`{"version":"2.1.0"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c = Convert(m, schemaOf(t, dir), dir); c.Valid || c.Problem != "the SARIF did not pass the schema check" {
+	if c = Convert(m, nil, dir); c.Valid || c.Problem != "the SARIF did not pass the schema check" {
 		t.Errorf("bad: %+v", c)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "out.sarif"), []byte(`{`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c = Convert(m, schemaOf(t, dir), dir); c.Valid || c.Problem != ProblemSARIFSchema {
+	if c = Convert(m, nil, dir); c.Valid || c.Problem != ProblemSARIFSchema {
 		t.Errorf("bad json: %+v", c)
 	}
-	if c = Convert(m, schemaOf(t, dir), t.TempDir()); c.Valid || c.Problem != "out.sarif is missing" {
+	if c = Convert(m, nil, t.TempDir()); c.Valid || c.Problem != "out.sarif is missing" {
 		t.Errorf("missing: %+v", c)
 	}
 }
 
-// schemaOf loads the skill's schema from dir. It is nil when dir has none.
+// schemaOf loads the skill's schema from dir. A test that wants no schema
+// passes nil to the function under test instead.
 func schemaOf(t *testing.T, dir string) *jsonschema.Schema {
 	t.Helper()
 	schema, err := LoadSchema(dir)
 	if err != nil {
-		return nil
+		t.Fatal(err)
 	}
 	return schema
 }

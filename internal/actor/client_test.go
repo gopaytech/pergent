@@ -327,11 +327,13 @@ func TestDownloadRetriesNetworkError(t *testing.T) {
 	url := srv.URL
 	srv.Close()
 	rs := &recSleep{}
-	_, err := newClient(url, rs).Download(context.Background(), Download{URL: "/x"})
+	c := newClient(url, rs)
+	c.Token = "secret-tok"
+	_, err := c.Download(context.Background(), Download{URL: "/x"})
 	if err == nil || len(rs.calls) != 2 {
 		t.Fatalf("err=%v sleeps=%v", err, rs.calls)
 	}
-	if strings.Contains(err.Error(), url) || strings.Contains(err.Error(), "tok") && strings.Contains(err.Error(), "Bearer") {
+	if strings.Contains(err.Error(), url) || strings.Contains(err.Error(), "secret-tok") {
 		t.Fatalf("error leaks: %v", err)
 	}
 }
@@ -388,5 +390,32 @@ func TestDownloadOptionalFieldDecodes(t *testing.T) {
 	var d Download
 	if err := json.Unmarshal([]byte(`{"url":"/a","path":"/b","optional":true}`), &d); err != nil || !d.Optional {
 		t.Fatalf("d=%+v err=%v", d, err)
+	}
+}
+
+func TestDownloadEmpty200IsAnError(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { n++ }))
+	defer srv.Close()
+	_, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x"})
+	if err == nil || !strings.Contains(err.Error(), "empty file") || n != 1 {
+		t.Fatalf("err=%v tries=%d", err, n)
+	}
+}
+
+func TestDownloadRedirectNeverSendsTokenElsewhere(t *testing.T) {
+	var gotAuth string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, "stolen")
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/x", http.StatusFound)
+	}))
+	defer srv.Close()
+	got, err := newClient(srv.URL, &recSleep{}).Download(context.Background(), Download{URL: "/x"})
+	if err == nil || got != nil || gotAuth != "" {
+		t.Fatalf("got=%q err=%v other saw auth %q", got, err, gotAuth)
 	}
 }

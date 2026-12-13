@@ -555,3 +555,42 @@ func TestActorRunOptionalDownloadNeverSendsTokenToOtherHost(t *testing.T) {
 		t.Fatal("the other host got a request")
 	}
 }
+
+func TestActorRunEmptyDownload(t *testing.T) {
+	for _, optional := range []bool{false, true} {
+		dir := t.TempDir()
+		f := newFakeServer(t, dlBundle(map[string]any{"url": "/runs/r/rev", "path": filepath.Join(dir, "rev.json"), "optional": optional}))
+		f.dl = func(w http.ResponseWriter, r *http.Request) {}
+		code, stderr := f.run(t, "tok", nil)
+		want := 70
+		if optional {
+			want = 0
+		}
+		if code != want {
+			t.Fatalf("optional=%v: code = %d, want %d; stderr = %s", optional, code, want, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "rev.json")); err == nil {
+			t.Fatalf("optional=%v: a file was written", optional)
+		}
+	}
+}
+
+func TestActorRunOptionalDownloadTooBigIsSkipped(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeServer(t, dlBundle(map[string]any{"url": "/runs/r/graph", "path": filepath.Join(dir, "graph.json"), "optional": true}))
+	chunk := make([]byte, 1<<20)
+	f.dl = func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < 65; i++ {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}
+	code, stderr := f.run(t, "tok", nil)
+	if code != 0 || !strings.Contains(stderr, "skipped") || !strings.Contains(stderr, "64 MiB") {
+		t.Fatalf("code = %d, stderr = %s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "graph.json")); err == nil {
+		t.Fatal("a file was written")
+	}
+}

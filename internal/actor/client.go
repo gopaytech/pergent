@@ -242,6 +242,10 @@ func (c *Client) Download(ctx context.Context, d Download) ([]byte, error) {
 		}
 		switch {
 		case code == http.StatusOK:
+			// An empty file is a lost result, never a pass.
+			if len(data) == 0 {
+				return nil, errors.New("download: the server sent an empty file")
+			}
 			return data, nil
 		case code == http.StatusNotFound && hdr.Get(noneHeader) == noneValue:
 			return nil, ErrNoResult

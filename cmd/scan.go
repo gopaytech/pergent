@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -365,6 +366,14 @@ func (s *scanner) scan(ctx context.Context) int {
 	m, entry, schema, err := loadScanSkill(in.skillDir)
 	if err != nil {
 		return s.setupFailed(causeSkill, err.Error())
+	}
+	if schema == nil {
+		// Another format has no schema to convert with, but a prior's
+		// dismissals may still use one. Load it now, before the model.
+		var serr error
+		if schema, serr = scan.LoadSchema(in.skillDir); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+			s.logger.Printf("warning: %s", redact.String(serr.Error()))
+		}
 	}
 	if len(in.categories) > 0 && m.Output.Format != scan.FormatCloudflare {
 		return s.setupFailed(causeCats, "the skill output format is "+m.Output.Format)

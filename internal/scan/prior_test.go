@@ -158,7 +158,7 @@ func TestWritePriorDropsBadDismissals(t *testing.T) {
 		t.Fatalf("records = %v", recs)
 	}
 	// With no usable schema, no dismissal is written (fail closed).
-	pr, err = WritePrior(p, priorManifest(), schemaOf(t, t.TempDir()), t.TempDir())
+	pr, err = WritePrior(p, priorManifest(), nil, t.TempDir())
 	dir = pr.Run
 	if err != nil || dir != "" {
 		t.Errorf("no schema: dir = %q, err = %v", dir, err)

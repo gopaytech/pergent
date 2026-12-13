@@ -1184,7 +1184,9 @@ func ptr(s string) *string { return &s }
 // The model may have a shell, and an actor runs as root. The skill's schema is
 // read before the model starts: a file that changes after that is not used.
 func TestScanSchemaReadOnceBeforeModel(t *testing.T) {
-	// A schema that passes every record, and a broken one.
+	// After the model started, the schema file is deleted, replaced by one that
+	// rejects every record, or replaced by one that passes every record while
+	// the model writes a bad record. The first schema must decide each time.
 	cases := []struct {
 		name     string
 		change   func(t *testing.T, schemaPath string)
