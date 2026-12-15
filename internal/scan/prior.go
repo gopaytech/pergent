@@ -153,15 +153,15 @@ func checkDismissed(d Dismissed) string {
 // WritePrior writes the prior run folder the skill reads: dir/run-1 holds the
 // state files the manifest lists, and each dismissal is a rejected record in
 // findings.json. Run is "" when there is nothing to write. A dismissal that
-// would break the skill's report-schema.json (in skillDir) is dropped with a
-// log line, and with no usable schema none is written.
+// would break the skill's report schema (loaded before the run) is dropped with
+// a log line, and with a nil schema none is written.
 //
 // When the prior has a continue key made by another skill commit, the
 // coverage ledger is left out (findings and dismissals stay) and
 // ContinueIgnored says so. When the commit is the same, the ledger is written
 // and the list of changed files is known, dir/changed-files.txt gets one path
 // per line. The input is not changed.
-func WritePrior(p Prior, m Manifest, skillDir, dir string) (PriorRun, error) {
+func WritePrior(p Prior, m Manifest, schema *jsonschema.Schema, dir string) (PriorRun, error) {
 	var res PriorRun
 	sameSkill := p.Continue != nil && p.Continue.SkillCommit == m.Commit
 	if p.Continue != nil && !sameSkill {
@@ -176,7 +176,7 @@ func WritePrior(p Prior, m Manifest, skillDir, dir string) (PriorRun, error) {
 			files[name] = []byte(text)
 		}
 	}
-	if merged, ok := mergeDismissals(files[findingsFile], p.Dismissed, skillDir); ok {
+	if merged, ok := mergeDismissals(files[findingsFile], p.Dismissed, schema); ok {
 		files[findingsFile] = merged
 	}
 	if len(files) == 0 {
@@ -216,18 +216,12 @@ func SkipLine(changedFiles string) string {
 
 // mergeDismissals puts the dismissals into the findings text as rejected
 // records. The bool is false when nothing changed.
-func mergeDismissals(findings []byte, dismissed []Dismissed, skillDir string) ([]byte, bool) {
+func mergeDismissals(findings []byte, dismissed []Dismissed, schema *jsonschema.Schema) ([]byte, bool) {
 	if len(dismissed) == 0 {
 		return nil, false
 	}
-	schemaData, err := ReadOutFile(skillDir, schemaFile, maxSchema)
-	if err != nil {
-		log.Printf("warning: prior: no dismissal written, the skill's schema is not readable")
-		return nil, false
-	}
-	schema, err := jsonschema.Compile(schemaData)
-	if err != nil {
-		log.Printf("warning: prior: no dismissal written, the skill's schema is not valid")
+	if schema == nil {
+		log.Printf("warning: prior: no dismissal written, the skill's schema is not available")
 		return nil, false
 	}
 	var records []json.RawMessage

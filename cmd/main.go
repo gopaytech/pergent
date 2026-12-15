@@ -40,6 +40,10 @@ func main() {
 		scanMain(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "actor-run" {
+		actorRunMain(os.Args[2:])
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "graph" {
 		os.Exit(graphMain(os.Args[2:], os.Stderr))
 	}

@@ -72,11 +72,18 @@ COPY --from=opencode /opencode /usr/local/bin/opencode
 COPY --from=builder /pergent /usr/local/bin/pergent
 COPY --from=skills --chown=root:root /out/ /opt/pergent/security-skills/
 
-# pergent reads the skill's report-schema.json after the model had a shell, so
-# the scan's user must not be able to write in the skill folder.
+# The skill folder is read-only for the scan's user, so the model cannot change
+# the skill's files in a Job. `pergent scan` also reads the manifest, the entry
+# file and report-schema.json once, before the model starts, and never again.
+# This matters in an actor, which runs as root.
 RUN chmod -R go-w /opt/pergent/security-skills \
     && test -z "$(find /opt/pergent/security-skills -perm /022)" \
     && test -z "$(find /opt/pergent/security-skills ! -user root)"
+# `pergent scan --source-url` needs an existing empty /work/repo (the caller
+# sets TMPDIR=/work). A Kubernetes Job mounts a volume over /work. An Agent
+# Substrate actor has no mount, so the folder must come from the image.
+RUN mkdir -p /work/repo
+
 RUN opencode --version \
     && node --version \
     && pergent scan --check-skill /opt/pergent/security-skills/security-audit \

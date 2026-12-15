@@ -1180,3 +1180,65 @@ func TestScanContinue(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// The model may have a shell, and an actor runs as root. The skill's schema is
+// read before the model starts: a file that changes after that is not used.
+func TestScanSchemaReadOnceBeforeModel(t *testing.T) {
+	// After the model started, the schema file is deleted, replaced by one that
+	// rejects every record, or replaced by one that passes every record while
+	// the model writes a bad record. The first schema must decide each time.
+	cases := []struct {
+		name     string
+		change   func(t *testing.T, schemaPath string)
+		findings string // written by the "model"; "" keeps the fixture
+		status   string
+		results  int
+	}{
+		{"deleted", func(t *testing.T, p string) {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}, "", "complete", 2},
+		{"replaced by a strict schema", func(t *testing.T, p string) {
+			if err := os.WriteFile(p, []byte(`{"not":{}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "", "complete", 2},
+		{"replaced by a schema that passes anything", func(t *testing.T, p string) {
+			if err := os.WriteFile(p, []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, `[{"id":"not a record"}]`, "failed", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			scanEnv(t, nil)
+			repo, _ := scanClone(t, nil)
+			skill := scanSkillDir(t)
+			schemaPath := filepath.Join(skill, "report-schema.json")
+			out := resultFile(t)
+			f := &fakeScan{files: allFixtures, check: func(o runner.Options) {
+				c.change(t, schemaPath)
+				if c.findings != "" {
+					writeFile(t, outputDirOf(t, o.Message), "findings.json", c.findings)
+				}
+			}}
+			st := newScanTest()
+			code := runScan(context.Background(), []string{"--repo-path", repo, "--skill", skill, "--result", out},
+				st.deps(f.run(t), fixedStats(1)))
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr:\n%s", code, st.stderr.String())
+			}
+			env := readEnvelope(t, out)
+			if env.Status == "complete" && c.status != "complete" {
+				t.Fatalf("a record that fails the first schema gave a complete scan")
+			}
+			if c.status == "complete" && (env.Status != "complete" || len(env.SARIF.Runs[0].Results) != c.results) {
+				t.Fatalf("status %q reason %q results %d, want complete with %d", env.Status, env.Reason, len(env.SARIF.Runs[0].Results), c.results)
+			}
+			if c.status != "complete" && len(env.SARIF.Runs[0].Results) != 0 {
+				t.Fatalf("results %d, want none", len(env.SARIF.Runs[0].Results))
+			}
+		})
+	}
+}

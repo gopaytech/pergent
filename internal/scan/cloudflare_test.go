@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/gopaytech/pergent/internal/jsonschema"
 	"github.com/gopaytech/pergent/internal/sarif"
 )
 
@@ -35,7 +36,7 @@ func copyFixtures(t *testing.T, names ...string) string {
 
 func TestConvertCloudflare(t *testing.T) {
 	t.Parallel()
-	c := Convert(cfManifest(), testdataDir, testdataDir)
+	c := Convert(cfManifest(), schemaOf(t, testdataDir), testdataDir)
 	if !c.Valid {
 		t.Fatalf("not valid: %s", c.Problem)
 	}
@@ -122,7 +123,7 @@ func TestConvertSeverityMap(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
 			writeFindings(t, dir, oneConfirmed("fp1", `"a.go"`, tt.in))
-			c := Convert(cfManifest(), dir, dir)
+			c := Convert(cfManifest(), schemaOf(t, dir), dir)
 			if !c.Valid || len(c.Results) != 1 {
 				t.Fatalf("valid=%v problem=%q results=%d", c.Valid, c.Problem, len(c.Results))
 			}
@@ -148,7 +149,7 @@ func TestConvertBadPathKeepsResult(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			writeFindings(t, dir, oneConfirmed("fp1", file, "high"))
-			c := Convert(cfManifest(), dir, dir)
+			c := Convert(cfManifest(), schemaOf(t, dir), dir)
 			if !c.Valid || len(c.Results) != 1 {
 				t.Fatalf("valid=%v problem=%q results=%d", c.Valid, c.Problem, len(c.Results))
 			}
@@ -165,7 +166,7 @@ func TestConvertRepeatedFingerprint(t *testing.T) {
 	one := oneConfirmed("same", `"a.go"`, "high")
 	two := oneConfirmed("same", `"b.go"`, "low")
 	writeFindings(t, dir, one[:len(one)-1]+","+two[1:])
-	c := Convert(cfManifest(), dir, dir)
+	c := Convert(cfManifest(), schemaOf(t, dir), dir)
 	if !c.Valid || len(c.Results) != 1 {
 		t.Fatalf("valid=%v problem=%q results=%d", c.Valid, c.Problem, len(c.Results))
 	}
@@ -177,7 +178,7 @@ func TestConvertRepeatedFingerprint(t *testing.T) {
 func TestConvertInvalid(t *testing.T) {
 	t.Parallel()
 	dir := copyFixtures(t, "report-schema.json")
-	c := Convert(cfManifest(), dir, dir)
+	c := Convert(cfManifest(), schemaOf(t, dir), dir)
 	if c.Valid || c.Problem != "findings.json is missing" || len(c.Results) != 0 {
 		t.Errorf("missing: %+v", c)
 	}
@@ -186,21 +187,21 @@ func TestConvertInvalid(t *testing.T) {
 		"unknown": `[{"verdict":"maybe","fingerprint":"x","title":"t"}]`,
 	} {
 		writeFindings(t, dir, body)
-		c = Convert(cfManifest(), dir, dir)
+		c = Convert(cfManifest(), schemaOf(t, dir), dir)
 		if c.Valid || c.Problem != "findings.json did not pass the skill's schema check" || len(c.Results) != 0 {
 			t.Errorf("%s: %+v", name, c)
 		}
 	}
 	writeFindings(t, dir, `[{"a":1,"a":2}]`)
-	if c = Convert(cfManifest(), dir, dir); c.Valid || c.Problem != "findings.json did not pass the skill's schema check" {
+	if c = Convert(cfManifest(), schemaOf(t, dir), dir); c.Valid || c.Problem != "findings.json did not pass the skill's schema check" {
 		t.Errorf("bad json: %+v", c)
 	}
 	writeFindings(t, dir, `[]`)
-	if c = Convert(cfManifest(), t.TempDir(), dir); c.Valid || c.Problem != "findings.json did not pass the skill's schema check" {
+	if c = Convert(cfManifest(), nil, dir); c.Valid || c.Problem != "findings.json did not pass the skill's schema check" {
 		t.Errorf("no schema: %+v", c)
 	}
 	writeFindings(t, dir, `[]`)
-	if c = Convert(cfManifest(), dir, dir); !c.Valid || len(c.Results) != 0 {
+	if c = Convert(cfManifest(), schemaOf(t, dir), dir); !c.Valid || len(c.Results) != 0 {
 		t.Errorf("empty list: %+v", c)
 	}
 }
@@ -210,11 +211,11 @@ func TestConvertInvalid(t *testing.T) {
 func TestConvertCoverageWithoutFindings(t *testing.T) {
 	t.Parallel()
 	dir := copyFixtures(t, "report-schema.json", "coverage-ledger.json")
-	if c := Convert(cfManifest(), dir, dir); c.Valid || c.Coverage != (Coverage{Done: 2, Planned: 3}) {
+	if c := Convert(cfManifest(), schemaOf(t, dir), dir); c.Valid || c.Coverage != (Coverage{Done: 2, Planned: 3}) {
 		t.Errorf("missing findings: %+v", c)
 	}
 	writeFindings(t, dir, `[{"verdict":"confirmed"}]`)
-	if c := Convert(cfManifest(), dir, dir); c.Valid || c.Coverage != (Coverage{Done: 2, Planned: 3}) {
+	if c := Convert(cfManifest(), schemaOf(t, dir), dir); c.Valid || c.Coverage != (Coverage{Done: 2, Planned: 3}) {
 		t.Errorf("bad findings: %+v", c)
 	}
 }
@@ -266,7 +267,7 @@ func TestReadOutFileRefusesLinksAndFIFOs(t *testing.T) {
 	} {
 		out := t.TempDir()
 		mk(filepath.Join(out, "findings.json"))
-		if c := Convert(cfManifest(), schema, out); c.Valid || c.Problem != "findings.json is missing" {
+		if c := Convert(cfManifest(), schemaOf(t, schema), out); c.Valid || c.Problem != "findings.json is missing" {
 			t.Errorf("Convert = %+v", c)
 		}
 	}
@@ -274,7 +275,7 @@ func TestReadOutFileRefusesLinksAndFIFOs(t *testing.T) {
 
 func TestConvertOutputPassesSARIFSchema(t *testing.T) {
 	t.Parallel()
-	c := Convert(cfManifest(), testdataDir, testdataDir)
+	c := Convert(cfManifest(), schemaOf(t, testdataDir), testdataDir)
 	if !c.Valid {
 		t.Fatal(c.Problem)
 	}
@@ -299,23 +300,50 @@ func TestConvertSARIFFormat(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "out.sarif"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := Convert(m, dir, dir)
+	c := Convert(m, nil, dir)
 	if !c.Valid || len(c.Results) != 1 || len(c.Rules) != 1 || c.RunStatus != "complete" {
 		t.Errorf("good: %+v", c)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "out.sarif"), []byte(`{"version":"2.1.0"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c = Convert(m, dir, dir); c.Valid || c.Problem != "the SARIF did not pass the schema check" {
+	if c = Convert(m, nil, dir); c.Valid || c.Problem != "the SARIF did not pass the schema check" {
 		t.Errorf("bad: %+v", c)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "out.sarif"), []byte(`{`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c = Convert(m, dir, dir); c.Valid || c.Problem != ProblemSARIFSchema {
+	if c = Convert(m, nil, dir); c.Valid || c.Problem != ProblemSARIFSchema {
 		t.Errorf("bad json: %+v", c)
 	}
-	if c = Convert(m, dir, t.TempDir()); c.Valid || c.Problem != "out.sarif is missing" {
+	if c = Convert(m, nil, t.TempDir()); c.Valid || c.Problem != "out.sarif is missing" {
 		t.Errorf("missing: %+v", c)
+	}
+}
+
+// schemaOf loads the skill's schema from dir. A test that wants no schema
+// passes nil to the function under test instead.
+func schemaOf(t *testing.T, dir string) *jsonschema.Schema {
+	t.Helper()
+	schema, err := LoadSchema(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schema
+}
+
+func TestLoadSchema(t *testing.T) {
+	if s, err := LoadSchema(copyFixtures(t, "report-schema.json")); err != nil || s == nil {
+		t.Fatalf("LoadSchema = %v, %v", s, err)
+	}
+	if _, err := LoadSchema(t.TempDir()); err == nil {
+		t.Fatal("a folder with no schema must fail")
+	}
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, "report-schema.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSchema(bad); err == nil {
+		t.Fatal("a schema that does not compile must fail")
 	}
 }

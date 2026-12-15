@@ -35,7 +35,7 @@ func TestWritePriorStateFiles(t *testing.T) {
 		"coverage-ledger.json": `{"a":  1}`,
 		"other.json":           "no",
 	}}
-	pr, err := WritePrior(p, priorManifest(), skill, out)
+	pr, err := WritePrior(p, priorManifest(), schemaOf(t, skill), out)
 	dir := pr.Run
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestWritePriorDismissalReplaces(t *testing.T) {
 		State:     map[string]string{"findings.json": state},
 		Dismissed: []Dismissed{{Fingerprint: "f1", Title: "Weak hash", File: "a/b.go", Line: 12, Reason: "false_positive", Comment: "It is a test key."}},
 	}
-	pr, err := WritePrior(p, priorManifest(), skill, t.TempDir())
+	pr, err := WritePrior(p, priorManifest(), schemaOf(t, skill), t.TempDir())
 	dir := pr.Run
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestWritePriorDismissalAdds(t *testing.T) {
 	}
 	for reason, words := range reasons {
 		p := Prior{Dismissed: []Dismissed{{Fingerprint: "f9", Title: "T", File: "x.go", Line: 0, Reason: reason}}}
-		pr, err := WritePrior(p, priorManifest(), skill, t.TempDir())
+		pr, err := WritePrior(p, priorManifest(), schemaOf(t, skill), t.TempDir())
 		dir := pr.Run
 		if err != nil {
 			t.Fatal(err)
@@ -148,7 +148,7 @@ func TestWritePriorDropsBadDismissals(t *testing.T) {
 		{Fingerprint: "nofile", Title: "T", File: "", Line: 2, Reason: "mitigated"},
 		{Fingerprint: "ok", Title: "Second", File: "a.go", Line: 2, Reason: "wont_fix"},
 	}}
-	pr, err := WritePrior(p, priorManifest(), skill, t.TempDir())
+	pr, err := WritePrior(p, priorManifest(), schemaOf(t, skill), t.TempDir())
 	dir := pr.Run
 	if err != nil {
 		t.Fatal(err)
@@ -158,14 +158,14 @@ func TestWritePriorDropsBadDismissals(t *testing.T) {
 		t.Fatalf("records = %v", recs)
 	}
 	// With no usable schema, no dismissal is written (fail closed).
-	pr, err = WritePrior(p, priorManifest(), t.TempDir(), t.TempDir())
+	pr, err = WritePrior(p, priorManifest(), nil, t.TempDir())
 	dir = pr.Run
 	if err != nil || dir != "" {
 		t.Errorf("no schema: dir = %q, err = %v", dir, err)
 	}
 	// A state findings.json that is not a record list drops the dismissals, keeps the state.
 	p.State = map[string]string{"findings.json": `{"x":1}`}
-	pr, err = WritePrior(p, priorManifest(), skill, t.TempDir())
+	pr, err = WritePrior(p, priorManifest(), schemaOf(t, skill), t.TempDir())
 	dir = pr.Run
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +183,7 @@ func TestWritePriorNone(t *testing.T) {
 		"only other keys": {State: map[string]string{"other.json": "x"}},
 	} {
 		out := t.TempDir()
-		pr, err := WritePrior(p, priorManifest(), skill, out)
+		pr, err := WritePrior(p, priorManifest(), schemaOf(t, skill), out)
 		dir := pr.Run
 		if err != nil || dir != "" {
 			t.Errorf("%s: dir = %q, err = %v", name, dir, err)
@@ -427,7 +427,7 @@ func TestWritePriorContinue(t *testing.T) {
 			m.Commit = pinnedCommit
 			out := t.TempDir()
 			p := Prior{State: tt.state, Dismissed: tt.dismissed, Continue: tt.cont}
-			pr, err := WritePrior(p, m, skill, out)
+			pr, err := WritePrior(p, m, schemaOf(t, skill), out)
 			if err != nil {
 				t.Fatal(err)
 			}

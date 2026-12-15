@@ -2,6 +2,7 @@ package scan
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -42,14 +43,31 @@ type Converted struct {
 	Coverage         Coverage
 }
 
-// Convert turns the output files of a skill into SARIF results. skillDir holds
-// the skill (and its report-schema.json), outDir the files the run wrote. Every
-// file in outDir is hostile, so none of them is trusted before it is checked.
-func Convert(m Manifest, skillDir, outDir string) Converted {
+// LoadSchema reads and compiles the skill's report-schema.json. A scan calls it
+// once, before the model starts, and uses the result for the whole run: the
+// model may have a shell and the skill folder may not stay as it was.
+func LoadSchema(skillDir string) (*jsonschema.Schema, error) {
+	data, err := ReadOutFile(skillDir, schemaFile, maxSchema)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", schemaFile, err)
+	}
+	schema, err := jsonschema.Compile(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", schemaFile, err)
+	}
+	return schema, nil
+}
+
+// Convert turns the output files of a skill into SARIF results. schema is the
+// skill's report schema, loaded before the run (LoadSchema); a nil schema
+// fails a cloudflare-findings skill closed. outDir holds the files the run
+// wrote. Every file in outDir is hostile, so none of them is trusted before it
+// is checked.
+func Convert(m Manifest, schema *jsonschema.Schema, outDir string) Converted {
 	if m.Output.Format == FormatSARIF {
 		return convertSARIF(m, outDir)
 	}
-	return convertCloudflare(skillDir, outDir)
+	return convertCloudflare(schema, outDir)
 }
 
 // The only Problem texts Convert gives. The envelope copies them as the reason.
@@ -135,7 +153,7 @@ var severityMap = map[string]struct{ level, severity, score string }{
 	"informational": {"note", "low", "1.0"},
 }
 
-func convertCloudflare(skillDir, outDir string) Converted {
+func convertCloudflare(schema *jsonschema.Schema, outDir string) Converted {
 	// The ledger's coverage is kept with no valid findings.json too: a
 	// partial scan still reports how far it came.
 	units, coverage := readLedger(outDir)
@@ -148,13 +166,8 @@ func convertCloudflare(skillDir, outDir string) Converted {
 	if err != nil {
 		return bad
 	}
-	// A missing or broken skill schema fails closed.
-	schemaData, err := ReadOutFile(skillDir, schemaFile, maxSchema)
-	if err != nil {
-		return bad
-	}
-	schema, err := jsonschema.Compile(schemaData)
-	if err != nil || len(schema.Validate(raw)) > 0 {
+	// A missing skill schema fails closed.
+	if schema == nil || len(schema.Validate(raw)) > 0 {
 		return bad
 	}
 	var records []cfRecord

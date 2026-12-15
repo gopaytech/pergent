@@ -4,12 +4,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 
-	"github.com/gopaytech/pergent/internal/jsonschema"
 	"github.com/gopaytech/pergent/internal/sarif"
 )
 
@@ -52,13 +50,9 @@ func sampleResult() sarif.Result {
 // image build runs it on the pinned skill, so a skill whose records changed
 // shape fails the build instead of every scan.
 func CheckSample(skillDir string) error {
-	schemaData, err := ReadOutFile(skillDir, schemaFile, maxSchema)
+	schema, err := LoadSchema(skillDir)
 	if err != nil {
-		return fmt.Errorf("%s: %w", schemaFile, err)
-	}
-	schema, err := jsonschema.Compile(schemaData)
-	if err != nil {
-		return fmt.Errorf("%s: %w", schemaFile, err)
+		return err
 	}
 
 	out, err := os.MkdirTemp("", "pergent-sample-")
@@ -69,7 +63,7 @@ func CheckSample(skillDir string) error {
 	if err := os.WriteFile(filepath.Join(out, findingsFile), sampleFindings, 0o600); err != nil {
 		return err
 	}
-	c := convertCloudflare(skillDir, out)
+	c := convertCloudflare(schema, out)
 	if !c.Valid {
 		return errors.New("the sample findings.json record does not pass the skill's report-schema.json")
 	}
