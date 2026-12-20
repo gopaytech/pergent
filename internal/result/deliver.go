@@ -15,8 +15,15 @@ import (
 
 // Retry timing for HTTP delivery. Package vars so tests can shrink them.
 var (
-	// retryDelays are the waits before each retry in normal mode.
-	retryDelays = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second}
+	// firstRetryDelay is the wait before the first retry in normal mode. Each
+	// later wait doubles, up to maxRetryDelay.
+	firstRetryDelay = 2 * time.Second
+	// maxRetryDelay is the longest wait between two tries in normal mode.
+	maxRetryDelay = 30 * time.Second
+	// retryWindow is how long normal mode keeps trying: no new try starts
+	// once it has passed since the first try. It covers a restart of the
+	// receiver.
+	retryWindow = 5 * time.Minute
 	// shortRetryDelay is the single retry wait in short mode (after SIGTERM).
 	shortRetryDelay = time.Second
 	// ShortDeadline bounds the whole HTTP delivery in short mode, and is how
@@ -25,6 +32,16 @@ var (
 	// requestTimeout bounds one HTTP request so a hung server cannot block.
 	requestTimeout = 30 * time.Second
 )
+
+// retryDelay is the wait before retry n (from 0) in normal mode:
+// firstRetryDelay doubled n times, at most maxRetryDelay.
+func retryDelay(n int) time.Duration {
+	d := firstRetryDelay
+	for i := 0; i < n && d < maxRetryDelay; i++ {
+		d *= 2
+	}
+	return min(d, maxRetryDelay)
+}
 
 // client never follows redirects: a followed 301/302/303 turns the POST into a
 // bodiless GET, and a 2xx on that GET would look like a delivery.
@@ -42,7 +59,8 @@ type Target struct {
 
 // Deliver sends data to every configured target and returns a combined error
 // naming each target that failed. A failing target does not stop the others.
-// With short set (after SIGTERM) HTTP uses one retry and a 20s overall limit.
+// HTTP retries a transient failure for up to retryWindow (5 minutes). With
+// short set (after SIGTERM) HTTP uses one retry and a 20s overall limit.
 func Deliver(ctx context.Context, data []byte, t Target, stdout io.Writer, short bool) error {
 	var errs []error
 	if t.Path == "-" {
@@ -89,14 +107,13 @@ func writeFile(path string, data []byte) error {
 }
 
 func postResult(ctx context.Context, data []byte, t Target, short bool) error {
-	delays := retryDelays
 	if short {
-		delays = []time.Duration{shortRetryDelay}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, ShortDeadline)
 		defer cancel()
 	}
 
+	start := time.Now()
 	var last error
 	for attempt := 0; ; attempt++ {
 		retry, err := postOnce(ctx, data, t)
@@ -104,10 +121,23 @@ func postResult(ctx context.Context, data []byte, t Target, short bool) error {
 			return nil
 		}
 		last = err
-		if !retry || attempt >= len(delays) {
+		if !retry {
 			return last
 		}
-		timer := time.NewTimer(delays[attempt])
+		var wait time.Duration
+		if short {
+			if attempt >= 1 {
+				return last
+			}
+			wait = shortRetryDelay
+		} else {
+			elapsed := time.Since(start)
+			if elapsed >= retryWindow {
+				return fmt.Errorf("%w (gave up after %s)", last, retryWindow)
+			}
+			wait = min(retryDelay(attempt), retryWindow-elapsed)
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

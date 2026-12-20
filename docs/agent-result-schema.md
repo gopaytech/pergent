@@ -337,7 +337,7 @@ Each HTTP request times out after 30 seconds; a timeout is a connection error an
 | 401, 403 | Bad or expired token | Not retried. Delivery failed. |
 | 413 | Body too large | Not retried. Delivery failed. |
 | Other 4xx | Rejected | Not retried. Delivery failed. |
-| 429, 5xx, connection error | Transient | Retried 3 times, after 2s, 4s and 8s. Then delivery failed. |
+| 429, 5xx, connection error | Transient | Retried with waits of 2s, 4s, 8s, 16s, then 30s, until 5 minutes have passed since the first try. Then delivery failed. |
 | Redirect (3xx) | | Never followed. The endpoint must answer the POST itself, so a redirecting endpoint fails. |
 
 After a `SIGTERM` the whole HTTP delivery gets 20 seconds, with a single retry after 1s, so it fits Kubernetes' 30-second grace period. A delivery already under way when the signal arrives is stopped 20 seconds after it.
