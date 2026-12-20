@@ -16,13 +16,17 @@ import (
 
 func shrinkDelays(t *testing.T) {
 	t.Helper()
-	oldRetry, oldShort, oldDeadline, oldReq := retryDelays, shortRetryDelay, ShortDeadline, requestTimeout
-	retryDelays = []time.Duration{time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond}
+	oldFirst, oldMax, oldWindow := firstRetryDelay, maxRetryDelay, retryWindow
+	oldShort, oldDeadline, oldReq := shortRetryDelay, ShortDeadline, requestTimeout
+	firstRetryDelay = time.Millisecond
+	maxRetryDelay = 5 * time.Millisecond
+	retryWindow = 200 * time.Millisecond
 	shortRetryDelay = time.Millisecond
 	ShortDeadline = 2 * time.Second
 	requestTimeout = 2 * time.Second
 	t.Cleanup(func() {
-		retryDelays, shortRetryDelay, ShortDeadline, requestTimeout = oldRetry, oldShort, oldDeadline, oldReq
+		firstRetryDelay, maxRetryDelay, retryWindow = oldFirst, oldMax, oldWindow
+		shortRetryDelay, ShortDeadline, requestTimeout = oldShort, oldDeadline, oldReq
 	})
 }
 
@@ -106,8 +110,67 @@ func TestDeliver_RetriesThenFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error")
 	}
-	if got := atomic.LoadInt32(n); got != 4 {
-		t.Errorf("requests = %d, want 4", got)
+	// The old limit was 4 tries; the window allows many more.
+	if got := atomic.LoadInt32(n); got <= 4 {
+		t.Errorf("requests = %d, want more than 4", got)
+	}
+}
+
+func TestRetryDelaySchedule(t *testing.T) {
+	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second,
+		16 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second}
+	for n, w := range want {
+		if got := retryDelay(n); got != w {
+			t.Errorf("retryDelay(%d) = %s, want %s", n, got, w)
+		}
+	}
+	for _, n := range []int{63, 64, 100} {
+		if got := retryDelay(n); got != 30*time.Second {
+			t.Errorf("retryDelay(%d) = %s, want 30s", n, got)
+		}
+	}
+}
+
+// Six failures, then 200: the old 4-try limit lost this result.
+func TestDeliver_RecoversAfterManyFailures(t *testing.T) {
+	shrinkDelays(t)
+	srv, n := statusServer(t, 503, 503, 503, 503, 503, 503, 200)
+	if err := Deliver(context.Background(), []byte("{}"), Target{URL: srv.URL, Token: "tok"}, io.Discard, false); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if got := atomic.LoadInt32(n); got != 7 {
+		t.Errorf("requests = %d, want 7", got)
+	}
+}
+
+// A server that never recovers: tries go on past 4, and none starts after the window.
+func TestDeliver_StopsAtWindow(t *testing.T) {
+	shrinkDelays(t)
+	var n int32
+	var first, last atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		now := time.Now().UnixNano()
+		if atomic.AddInt32(&n, 1) == 1 {
+			first.Store(now)
+		}
+		last.Store(now)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	start := time.Now()
+	err := Deliver(context.Background(), []byte("{}"), Target{URL: srv.URL, Token: "tok"}, io.Discard, false)
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("err = %v, want one naming 503", err)
+	}
+	if got := atomic.LoadInt32(&n); got <= 4 {
+		t.Errorf("requests = %d, want more than 4", got)
+	}
+	if span := time.Duration(last.Load() - first.Load()); span > retryWindow+maxRetryDelay {
+		t.Errorf("last try started %s after the first, want at most %s", span, retryWindow+maxRetryDelay)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("took %s, the window did not stop the retries", took)
 	}
 }
 
@@ -158,7 +221,8 @@ func TestDeliver_ShortOverallLimit(t *testing.T) {
 
 func TestDeliver_CancelDuringWait(t *testing.T) {
 	shrinkDelays(t)
-	retryDelays = []time.Duration{5 * time.Second}
+	firstRetryDelay = 5 * time.Second
+	maxRetryDelay = 5 * time.Second
 	srv, _ := statusServer(t, 503)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -271,20 +335,22 @@ func TestDeliver_HTTPStillRunsWhenFileFails(t *testing.T) {
 
 // Captured at package init, before any test shrinks the timing vars.
 var (
-	initRetryDelays     = append([]time.Duration(nil), retryDelays...)
+	initFirstRetryDelay = firstRetryDelay
+	initMaxRetryDelay   = maxRetryDelay
+	initRetryWindow     = retryWindow
 	initShortRetryDelay = shortRetryDelay
 	initShortDeadline   = ShortDeadline
 )
 
 func TestDeliver_DefaultTimings(t *testing.T) {
-	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second}
-	if len(initRetryDelays) != len(want) {
-		t.Fatalf("retryDelays = %v, want %v", initRetryDelays, want)
+	if initFirstRetryDelay != 2*time.Second {
+		t.Errorf("firstRetryDelay = %s, want 2s", initFirstRetryDelay)
 	}
-	for i := range want {
-		if initRetryDelays[i] != want[i] {
-			t.Fatalf("retryDelays = %v, want %v", initRetryDelays, want)
-		}
+	if initMaxRetryDelay != 30*time.Second {
+		t.Errorf("maxRetryDelay = %s, want 30s", initMaxRetryDelay)
+	}
+	if initRetryWindow != 5*time.Minute {
+		t.Errorf("retryWindow = %s, want 5m", initRetryWindow)
 	}
 	if initShortRetryDelay != time.Second {
 		t.Errorf("shortRetryDelay = %s, want 1s", initShortRetryDelay)
