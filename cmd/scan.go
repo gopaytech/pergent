@@ -468,7 +468,8 @@ func (s *scanner) scan(ctx context.Context) int {
 
 	stop, kind := scanStop(res, u.budgetHit)
 	ended := res // the run whose cause the envelope reads
-	if fres, fu, asked := s.followUp(ctx, m, opts, res, u, outDir, start); asked {
+	fres, fu, asked := s.followUp(ctx, m, opts, res, u, outDir, start)
+	if asked {
 		u = fu
 		switch fstop, fkind := scanStop(fres, fu.budgetHit); {
 		case fstop == scan.StopNone:
@@ -491,6 +492,7 @@ func (s *scanner) scan(ctx context.Context) int {
 		Out:           scan.Convert(m, schema, outDir),
 		State:         scan.ReadState(m, outDir),
 		Usage:         scan.UsageFrom(stats, source, u.stream),
+		FollowUp:      asked,
 		Manifest:      m,
 		Categories:    in.categories, ContinueIgnored: s.continueIgnored,
 	})

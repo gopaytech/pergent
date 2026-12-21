@@ -200,6 +200,7 @@ Decided in this order. The texts are exact.
 | The run completed, `findings.json` missing (also after the follow-up) or bad | `failed` | `findings.json is missing` or `findings.json did not pass the skill's schema check` |
 | The run completed, `run_status` is not `complete` | `partial` | `the skill did not mark the run complete`, plus `: <incomplete_reason>` when it matches `^[a-z0-9_]{1,64}$` |
 | The SARIF was cut to fit (bytes or count) | `partial` | `the SARIF was cut to fit the size limit` |
+| `findings.json` was written only after the [follow-up](#when-findingsjson-is-missing) | `partial` | `the report was written only after a follow-up message` |
 | Otherwise | `complete` | `""` |
 
 The causes of a scan that could not start: `the inputs are not valid` (a usage error), `the skill is not usable` (the manifest, the entry file or the report schema), `the checkout is not usable`, `the checkout could not be cleaned` (an instruction or denied file could not be deleted), `opencode is not usable` (the version check), `the work folder could not be made` and `the opencode config could not be made`. The log line before the envelope has the detail.
@@ -225,12 +226,12 @@ pergent sends it only when all of these are true:
 
 The follow-up gets the time left of `--timeout`, and the steps left: the step limit less the steps used, at least 20, never more than the step limit. There is never a second follow-up. The log shows `scan: findings.json is missing after step N; asking the model once more`, and `scan: findings.json written after the follow-up` when the file is there after it.
 
-After the follow-up, the files decide the status, as after any run that ended on its own. When the follow-up does not end on its own:
+A report written after the follow-up is never `complete`, even when the skill marked the run complete. The model may have lost track of what it found, so an empty list then is not a clean scan. Its findings are kept, the status is `partial`, and the reason adds `the report was written only after a follow-up message`. When the follow-up does not end on its own:
 
 | The follow-up | `status`, `reason` |
 |---|---|
 | Is stopped by a signal or the token budget | `partial`, `cancelled` or `token budget reached` |
-| Fails or times out, and `findings.json` is there now | `partial`, by the stop table above. Never `complete`. |
+| Fails or times out, and `findings.json` is there now | `partial`, by the stop table above, plus the follow-up reason |
 | Fails or times out, and `findings.json` is still missing | `failed`, `findings.json is missing`, as without a follow-up |
 
 `usage` counts both runs. The `opencode stats` read after the run covers both, since they share the data folder. The main session's count adds both runs, and so does the token budget.

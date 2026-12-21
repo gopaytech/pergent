@@ -366,3 +366,30 @@ func TestBuildCategories(t *testing.T) {
 		})
 	}
 }
+
+// A report read after the follow-up message is never complete, even when the
+// skill marked the run complete: an empty list then is not a clean scan.
+func TestBuildFollowUpNeverComplete(t *testing.T) {
+	out := Converted{Valid: true, RunStatus: "complete"}
+	for _, c := range []struct {
+		name     string
+		followUp bool
+		status   string
+		reason   string
+	}{
+		{"no follow-up", false, "complete", ""},
+		{"after a follow-up", true, "partial", reasonFollowUp},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, env := Build(EndInput{Commit: "abc", Stop: StopNone, Out: out, FollowUp: c.followUp})
+			if env.Status != c.status || env.Reason != c.reason {
+				t.Errorf("status %q reason %q, want %q %q", env.Status, env.Reason, c.status, c.reason)
+			}
+		})
+	}
+	// A failed scan stays failed: the follow-up adds no reason to it.
+	_, env := Build(EndInput{Commit: "abc", Stop: StopNone, Out: Converted{Problem: "findings.json is missing"}, FollowUp: true})
+	if env.Status != "failed" || env.Reason != "findings.json is missing" {
+		t.Errorf("status %q reason %q, want failed, findings.json is missing", env.Status, env.Reason)
+	}
+}

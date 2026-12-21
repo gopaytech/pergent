@@ -1289,8 +1289,9 @@ func TestScanFollowUp(t *testing.T) {
 		if f.calls.Load() != 2 {
 			t.Fatalf("%d runs, want the scan and one follow-up", f.calls.Load())
 		}
-		if env.Status != "complete" || len(env.SARIF.Runs[0].Results) != 2 {
-			t.Errorf("status %q reason %q, %d results; want complete with the follow-up's findings", env.Status, env.Reason, len(env.SARIF.Runs[0].Results))
+		// Never complete: the model may have lost track of what it found.
+		if env.Status != "partial" || env.Reason != "the report was written only after a follow-up message" || len(env.SARIF.Runs[0].Results) != 2 {
+			t.Errorf("status %q reason %q, %d results; want partial with the follow-up's findings", env.Status, env.Reason, len(env.SARIF.Runs[0].Results))
 		}
 		first, o := f.seen, f.followSeen[0]
 		want := "You stopped before you wrote the report. Write your findings now to " + filepath.Join(f.out, "findings.json") +
@@ -1470,7 +1471,7 @@ func TestScanFollowUpUsageAndEnd(t *testing.T) {
 		status, reason string
 	}{
 		{"fails and writes nothing", false, false, "failed", "findings.json is missing"},
-		{"fails after it wrote the file", true, false, "partial", "time limit reached"},
+		{"fails after it wrote the file", true, false, "partial", "time limit reached; the report was written only after a follow-up message"},
 		{"a signal stops it", false, true, "partial", "cancelled"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
