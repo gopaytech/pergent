@@ -270,6 +270,29 @@ func TestReadOutFileRefusesLinksAndFIFOs(t *testing.T) {
 		if c := Convert(cfManifest(), schemaOf(t, schema), out); c.Valid || c.Problem != "findings.json is missing" {
 			t.Errorf("Convert = %+v", c)
 		}
+		if !ReportMissing(cfManifest(), out) {
+			t.Error("ReportMissing = false, want true as Convert says")
+		}
+	}
+}
+
+// ReportMissing is Convert's "is missing": a file that is there but fails
+// the schema is not missing.
+func TestReportMissing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if !ReportMissing(cfManifest(), dir) {
+		t.Error("no file: ReportMissing = false")
+	}
+	for _, body := range []string{`{"x":1}`, `not json`, `[]`} {
+		writeFindings(t, dir, body)
+		if ReportMissing(cfManifest(), dir) {
+			t.Errorf("%s: ReportMissing = true, want false", body)
+		}
+	}
+	m := Manifest{Output: ManifestOutput{Path: "out.sarif", Format: FormatSARIF}}
+	if !ReportMissing(m, dir) || ReportFile(m) != "out.sarif" || ReportFile(cfManifest()) != "findings.json" {
+		t.Errorf("sarif: ReportMissing %v, ReportFile %q and %q", ReportMissing(m, dir), ReportFile(m), ReportFile(cfManifest()))
 	}
 }
 

@@ -67,7 +67,36 @@ func Convert(m Manifest, schema *jsonschema.Schema, outDir string) Converted {
 	if m.Output.Format == FormatSARIF {
 		return convertSARIF(m, outDir)
 	}
-	return convertCloudflare(schema, outDir)
+	return convertCloudflare(m, schema, outDir)
+}
+
+// reportFile is the file a skill writes its findings to, and its size limit.
+func reportFile(m Manifest) (string, int64) {
+	if m.Output.Format == FormatSARIF {
+		return m.Output.Path, maxSARIFFile
+	}
+	return findingsFile, maxFindings
+}
+
+// readReport reads the skill's report file from outDir. An error means the
+// file is missing for Convert: not there, a link, a FIFO, a folder or too big.
+func readReport(m Manifest, outDir string) (string, []byte, error) {
+	name, max := reportFile(m)
+	data, err := ReadOutFile(outDir, name, max)
+	return name, data, err
+}
+
+// ReportFile is the name of the file the skill writes its findings to.
+func ReportFile(m Manifest) string {
+	name, _ := reportFile(m)
+	return name
+}
+
+// ReportMissing reports whether Convert would find the report file missing
+// (problemMissing). A file that is there but fails a schema is not missing.
+func ReportMissing(m Manifest, outDir string) bool {
+	_, _, err := readReport(m, outDir)
+	return err != nil
 }
 
 // The only Problem texts Convert gives. The envelope copies them as the reason.
@@ -84,8 +113,7 @@ func problemSchema(name string) string {
 const ProblemSARIFSchema = "the SARIF did not pass the schema check"
 
 func convertSARIF(m Manifest, outDir string) Converted {
-	name := m.Output.Path
-	data, err := ReadOutFile(outDir, name, maxSARIFFile)
+	name, data, err := readReport(m, outDir)
 	if err != nil {
 		return Converted{Problem: problemMissing(name)}
 	}
@@ -153,14 +181,14 @@ var severityMap = map[string]struct{ level, severity, score string }{
 	"informational": {"note", "low", "1.0"},
 }
 
-func convertCloudflare(schema *jsonschema.Schema, outDir string) Converted {
+func convertCloudflare(m Manifest, schema *jsonschema.Schema, outDir string) Converted {
 	// The ledger's coverage is kept with no valid findings.json too: a
 	// partial scan still reports how far it came.
 	units, coverage := readLedger(outDir)
 	bad := Converted{Problem: problemSchema(findingsFile), Coverage: coverage}
-	data, err := ReadOutFile(outDir, findingsFile, maxFindings)
+	name, data, err := readReport(m, outDir)
 	if err != nil {
-		return Converted{Problem: problemMissing(findingsFile), Coverage: coverage}
+		return Converted{Problem: problemMissing(name), Coverage: coverage}
 	}
 	raw, err := jsonschema.Decode(data, maxFindings, jsonDepth)
 	if err != nil {
