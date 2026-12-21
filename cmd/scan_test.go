@@ -90,9 +90,20 @@ type fakeScan struct {
 	check   func(o runner.Options)
 	// result, when set, is what run returns after it copies the files.
 	result *runner.RunResult
+	// sessionID and steps are the first run's when result is nil. A scan
+	// asks the model once more only in a session it knows.
+	sessionID string
+	steps     int
+	// follow, when set, answers every later call (the follow-up), with the
+	// first call's output folder. Without it a later call ends on its own
+	// and writes nothing.
+	follow func(ctx context.Context, out string, o runner.Options) runner.RunResult
 
 	calls atomic.Int32
-	seen  runner.Options
+	// seen is the first call's options, followSeen the later calls'.
+	seen       runner.Options
+	followSeen []runner.Options
+	out        string
 }
 
 var outputRe = regexp.MustCompile(`Output directory: (.+?)\. Prior run:`)
@@ -108,9 +119,16 @@ func outputDirOf(t *testing.T, message string) string {
 
 func (f *fakeScan) run(t *testing.T) func(context.Context, runner.Options) runner.RunResult {
 	return func(ctx context.Context, o runner.Options) runner.RunResult {
-		f.calls.Add(1)
+		if f.calls.Add(1) > 1 {
+			f.followSeen = append(f.followSeen, o)
+			if f.follow != nil {
+				return f.follow(ctx, f.out, o)
+			}
+			return runner.RunResult{Status: runner.StatusCompleted, Output: "done", SessionID: f.sessionID}
+		}
 		f.seen = o
 		out := outputDirOf(t, o.Message)
+		f.out = out
 		for _, name := range f.files {
 			copyFile(t, filepath.Join(scanFixtures, name), filepath.Join(out, name))
 		}
@@ -135,7 +153,7 @@ func (f *fakeScan) run(t *testing.T) func(context.Context, runner.Options) runne
 		if f.result != nil {
 			return *f.result
 		}
-		return runner.RunResult{Status: runner.StatusCompleted, Output: "done"}
+		return runner.RunResult{Status: runner.StatusCompleted, Output: "done", SessionID: f.sessionID, Steps: make([]runner.StepUsage, f.steps)}
 	}
 }
 
@@ -1238,6 +1256,242 @@ func TestScanSchemaReadOnceBeforeModel(t *testing.T) {
 			}
 			if c.status != "complete" && len(env.SARIF.Runs[0].Results) != 0 {
 				t.Fatalf("results %d, want none", len(env.SARIF.Runs[0].Results))
+			}
+		})
+	}
+}
+
+// The run ended on its own without findings.json: the scan asks the model
+// once more, in the same session, and the files decide the status.
+func TestScanFollowUp(t *testing.T) {
+	scanEnv(t, nil)
+	repo, _ := scanClone(t, nil)
+	skill := scanSkillDir(t)
+	noFindings := []string{"coverage-ledger.json", "run-metadata.json"}
+	writesFindings := func(_ context.Context, out string, _ runner.Options) runner.RunResult {
+		copyFile(t, filepath.Join(scanFixtures, "findings.json"), filepath.Join(out, "findings.json"))
+		return runner.RunResult{Status: runner.StatusCompleted, Output: "done", SessionID: "ses_scan"}
+	}
+	scanWith := func(t *testing.T, f *fakeScan, args ...string) (scan.Envelope, string) {
+		t.Helper()
+		out := resultFile(t)
+		st := newScanTest()
+		args = append([]string{"--repo-path", repo, "--skill", skill, "--result", out}, args...)
+		if code := runScan(context.Background(), args, st.deps(f.run(t), fixedStats(70))); code != 0 {
+			t.Fatalf("exit %d; stderr:\n%s", code, st.stderr.String())
+		}
+		return readEnvelope(t, out), st.stderr.String()
+	}
+
+	t.Run("asks once in the same session", func(t *testing.T) {
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", steps: 27, follow: writesFindings}
+		env, stderr := scanWith(t, f)
+		if f.calls.Load() != 2 {
+			t.Fatalf("%d runs, want the scan and one follow-up", f.calls.Load())
+		}
+		// Never complete: the model may have lost track of what it found.
+		if env.Status != "partial" || env.Reason != "the report was written only after a follow-up message" || len(env.SARIF.Runs[0].Results) != 2 {
+			t.Errorf("status %q reason %q, %d results; want partial with the follow-up's findings", env.Status, env.Reason, len(env.SARIF.Runs[0].Results))
+		}
+		first, o := f.seen, f.followSeen[0]
+		want := "You stopped before you wrote the report. Write your findings now to " + filepath.Join(f.out, "findings.json") +
+			", in the format the skill's report-schema.json asks for. If you found nothing, write an empty list: []. Do not start the audit again."
+		if o.Message != want {
+			t.Errorf("follow-up message\n%q\nwant\n%q", o.Message, want)
+		}
+		if o.Session != "ses_scan" || first.Session != "" {
+			t.Errorf("sessions %q then %q, want none then ses_scan", first.Session, o.Session)
+		}
+		if o.DataDir != first.DataDir || o.ConfigPath != first.ConfigPath || o.RepoPath != first.RepoPath ||
+			o.SkillName != first.SkillName || !slices.Equal(o.ExcludeEnv, first.ExcludeEnv) || !o.Once || len(o.Files) != 0 || o.OnUsage == nil {
+			t.Errorf("follow-up options %+v, want the first run's %+v", o, first)
+		}
+		if o.StepLimit != 600-27 || o.Timeout <= 0 || o.Timeout > first.Timeout {
+			t.Errorf("follow-up step limit %d timeout %s, want 573 and at most %s", o.StepLimit, o.Timeout, first.Timeout)
+		}
+		asked := strings.Index(stderr, "scan: findings.json is missing after step 27; asking the model once more\n")
+		written := strings.Index(stderr, "scan: findings.json written after the follow-up\n")
+		if asked < 0 || written < asked {
+			t.Errorf("stderr has not both log lines in order:\n%s", stderr)
+		}
+	})
+
+	t.Run("a second missing file sends no second message", func(t *testing.T) {
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", steps: 27}
+		env, stderr := scanWith(t, f)
+		if f.calls.Load() != 2 {
+			t.Errorf("%d runs, want 2", f.calls.Load())
+		}
+		if env.Status != "failed" || env.Reason != "findings.json is missing" {
+			t.Errorf("status %q reason %q, want failed, findings.json is missing", env.Status, env.Reason)
+		}
+		if strings.Count(stderr, "asking the model once more") != 1 || strings.Contains(stderr, "written after the follow-up") {
+			t.Errorf("stderr:\n%s", stderr)
+		}
+	})
+
+	t.Run("the step limit left", func(t *testing.T) {
+		for _, c := range []struct {
+			steps     int
+			args      []string
+			wantLimit int
+		}{
+			{595, nil, 20},                         // the floor
+			{5, []string{"--max-turns", "10"}, 10}, // never more than the original
+		} {
+			f := &fakeScan{files: noFindings, sessionID: "ses_scan", steps: c.steps}
+			scanWith(t, f, c.args...)
+			if len(f.followSeen) != 1 || f.followSeen[0].StepLimit != c.wantLimit {
+				t.Errorf("%d steps %v: follow-ups %+v, want one with limit %d", c.steps, c.args, f.followSeen, c.wantLimit)
+			}
+		}
+	})
+
+	notAsked := []struct {
+		name   string
+		f      *fakeScan
+		reason string
+		setup  func(t *testing.T)
+		args   []string
+	}{
+		{name: "findings.json is there", f: &fakeScan{files: allFixtures, sessionID: "ses_scan"}},
+		{name: "findings.json fails the schema", reason: "findings.json did not pass the skill's schema check",
+			f: &fakeScan{files: noFindings, sessionID: "ses_scan", check: func(o runner.Options) {
+				writeFile(t, outputDirOf(t, o.Message), "findings.json", `{"x":1}`)
+			}}},
+		{name: "no session", reason: "findings.json is missing", f: &fakeScan{files: noFindings}},
+		{name: "no time left", reason: "findings.json is missing", f: &fakeScan{files: noFindings, sessionID: "ses_scan"},
+			setup: func(t *testing.T) {
+				old := followUpMinTime
+				followUpMinTime = 7 * time.Hour
+				t.Cleanup(func() { followUpMinTime = old })
+			}},
+		{name: "a sarif skill", reason: "findings.json is missing", f: &fakeScan{files: noFindings, sessionID: "ses_scan"},
+			args: []string{"--skill", sarifSkill(t)}},
+	}
+	for _, kind := range []runner.CauseKind{runner.CauseTimeout, runner.CauseStepLimit, runner.CauseCancelled, runner.CauseExitError, runner.CauseNoAnswer} {
+		notAsked = append(notAsked, struct {
+			name   string
+			f      *fakeScan
+			reason string
+			setup  func(t *testing.T)
+			args   []string
+		}{name: string(kind), f: &fakeScan{files: noFindings, result: &runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan",
+			Cause: &runner.Cause{Kind: kind, StopReason: "the review was cancelled"}}}})
+	}
+	for _, c := range notAsked {
+		t.Run("not asked: "+c.name, func(t *testing.T) {
+			if c.setup != nil {
+				c.setup(t)
+			}
+			env, stderr := scanWith(t, c.f, c.args...)
+			if c.f.calls.Load() != 1 || strings.Contains(stderr, "asking the model once more") {
+				t.Errorf("%d runs, want no follow-up; stderr:\n%s", c.f.calls.Load(), stderr)
+			}
+			if c.reason != "" && env.Reason != c.reason {
+				t.Errorf("reason %q, want %q", env.Reason, c.reason)
+			}
+		})
+	}
+}
+
+// The envelope's usage counts both runs, the budget counts both, and a
+// follow-up that does not end on its own decides the status only when it
+// stopped the scan or wrote the file.
+func TestScanFollowUpUsageAndEnd(t *testing.T) {
+	failingStats := func(context.Context, string) (runner.Stats, error) { return runner.Stats{}, errors.New("no stats") }
+	noFindings := []string{"coverage-ledger.json", "run-metadata.json"}
+	scanWith := func(t *testing.T, f *fakeScan, stats func(context.Context, string) (runner.Stats, error), st *scanTest) scan.Envelope {
+		t.Helper()
+		repo, _ := scanClone(t, nil)
+		out := resultFile(t)
+		if code := runScan(context.Background(), []string{"--repo-path", repo, "--skill", scanSkillDir(t), "--result", out},
+			st.deps(f.run(t), stats)); code != 0 {
+			t.Fatalf("exit %d; stderr:\n%s", code, st.stderr.String())
+		}
+		if f.calls.Load() != 2 {
+			t.Fatalf("%d runs, want 2", f.calls.Load())
+		}
+		return readEnvelope(t, out)
+	}
+	followUsage := func(u runner.Usage, res runner.RunResult) func(context.Context, string, runner.Options) runner.RunResult {
+		return func(_ context.Context, _ string, o runner.Options) runner.RunResult {
+			o.OnUsage(u)
+			return res
+		}
+	}
+	done := runner.RunResult{Status: runner.StatusCompleted, Output: "done", SessionID: "ses_scan"}
+
+	t.Run("the stream sums both runs", func(t *testing.T) {
+		scanEnv(t, nil)
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", usage: &runner.Usage{Input: 10, Output: 1},
+			follow: followUsage(runner.Usage{Input: 7, Output: 2}, done)}
+		env := scanWith(t, f, failingStats, newScanTest())
+		if env.Usage.Source != "stream" || env.Usage.Tokens.Input != 17 || env.Usage.Tokens.Output != 3 {
+			t.Errorf("usage %+v, want the stream of both runs", env.Usage)
+		}
+	})
+	t.Run("the stats are read after the follow-up", func(t *testing.T) {
+		scanEnv(t, nil)
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", usage: &runner.Usage{Input: 10}, follow: followUsage(runner.Usage{Input: 7}, done)}
+		stats := func(context.Context, string) (runner.Stats, error) {
+			return runner.Stats{Sessions: 1, Steps: 5, Tokens: runner.Usage{Input: 100 * int(f.calls.Load())}}, nil
+		}
+		env := scanWith(t, f, stats, newScanTest())
+		if env.Usage.Source != "stats" || env.Usage.Tokens.Input != 200 || env.Usage.Steps != 5 {
+			t.Errorf("usage %+v, want the stats read after both runs", env.Usage)
+		}
+	})
+	t.Run("the budget counts both runs", func(t *testing.T) {
+		scanEnv(t, map[string]string{"PERGENT_TOKEN_BUDGET": "15"})
+		st := newScanTest()
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", usage: &runner.Usage{Input: 10}}
+		f.follow = func(ctx context.Context, _ string, o runner.Options) runner.RunResult {
+			o.OnUsage(runner.Usage{Input: 7})
+			st.tick <- time.Now()
+			// The budget stops the run at once; the timer only ends a run
+			// the budget missed, so the test fails instead of hanging.
+			select {
+			case <-ctx.Done():
+				return runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan", Cause: &runner.Cause{Kind: runner.CauseCancelled, StopReason: budgetReason}}
+			case <-time.After(10 * time.Second):
+				return runner.RunResult{Status: runner.StatusCompleted, Output: "done", SessionID: "ses_scan"}
+			}
+		}
+		env := scanWith(t, f, failingStats, st)
+		if env.Status != "partial" || env.Reason != "token budget reached" || env.Usage.Tokens.Input != 17 {
+			t.Errorf("status %q reason %q usage %+v, want the budget stop at 17", env.Status, env.Reason, env.Usage)
+		}
+	})
+
+	timedOut := runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan", Cause: &runner.Cause{Kind: runner.CauseTimeout}}
+	for _, c := range []struct {
+		name           string
+		writes, signal bool
+		status, reason string
+	}{
+		{"fails and writes nothing", false, false, "failed", "findings.json is missing"},
+		{"fails after it wrote the file", true, false, "partial", "time limit reached; the report was written only after a follow-up message"},
+		{"a signal stops it", false, true, "partial", "cancelled"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			scanEnv(t, nil)
+			st := newScanTest()
+			f := &fakeScan{files: noFindings, sessionID: "ses_scan"}
+			f.follow = func(ctx context.Context, out string, _ runner.Options) runner.RunResult {
+				if c.writes {
+					copyFile(t, filepath.Join(scanFixtures, "findings.json"), filepath.Join(out, "findings.json"))
+				}
+				if !c.signal {
+					return timedOut
+				}
+				st.signals <- syscall.SIGTERM
+				<-ctx.Done()
+				return runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan", Cause: &runner.Cause{Kind: runner.CauseCancelled, StopReason: signalReason}}
+			}
+			env := scanWith(t, f, fixedStats(70), st)
+			if env.Status != c.status || env.Reason != c.reason {
+				t.Errorf("status %q reason %q, want %s, %s", env.Status, env.Reason, c.status, c.reason)
 			}
 		})
 	}

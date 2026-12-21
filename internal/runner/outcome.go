@@ -37,6 +37,9 @@ const (
 	CauseExitError       CauseKind = "exit_error"
 	CauseNoAnswer        CauseKind = "no_answer"
 	CauseCancelled       CauseKind = "cancelled"
+	// CauseWrongSession is a run asked to continue a session (Options.Session)
+	// whose output named another one.
+	CauseWrongSession CauseKind = "wrong_session"
 )
 
 // Cause is a failed run's reason, with the numbers pergent could observe.
@@ -174,6 +177,9 @@ func (c Cause) Message() string {
 			msg = fmt.Sprintf("opencode failed %s without producing a review: %s.", c.atStep(), c.ExitErr)
 		}
 
+	case CauseWrongSession:
+		msg = fmt.Sprintf("opencode did not continue the session it was asked to continue, so it was stopped %s.", c.atStep())
+
 	case CauseNoAnswer:
 		switch {
 		case c.OutputUnread:
@@ -290,6 +296,9 @@ type attempt struct {
 	// clean exit.
 	runErr      error
 	stderrLines []string
+	// wrongSession is set when the output named another session than
+	// Options.Session.
+	wrongSession bool
 }
 
 // classify turns one attempt into a result. elapsed is the time since the
@@ -301,6 +310,14 @@ func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
 		StepLimit:      opts.StepLimit,
 		LastStepTokens: t.LastStepTokens,
 		ContextLimit:   opts.ContextLimit,
+	}
+
+	// opencode started another session than the one to continue: what it
+	// did there is not the run that was asked for, answer or not.
+	if a.wrongSession {
+		c := base
+		c.Kind = CauseWrongSession
+		return StatusFailed, &c
 	}
 
 	// The review was stopped, so opencode was killed: that is the cause, not

@@ -63,7 +63,7 @@ func CheckSample(skillDir string) error {
 	if err := os.WriteFile(filepath.Join(out, findingsFile), sampleFindings, 0o600); err != nil {
 		return err
 	}
-	c := convertCloudflare(schema, out)
+	c := convertCloudflare(Manifest{Output: ManifestOutput{Path: findingsFile, Format: FormatCloudflare}}, schema, out)
 	if !c.Valid {
 		return errors.New("the sample findings.json record does not pass the skill's report-schema.json")
 	}

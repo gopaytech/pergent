@@ -8,7 +8,7 @@ What a scan does, in order:
 2. Checks the skill: its `pergent-scan.yaml`, its entry file (the agent prompt) and, for a `cloudflare-findings` skill, its `report-schema.json`.
 3. Deletes every instruction file (`AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, the root's too), every symlink that leaves the folder or points to a denied file, and every file the read rules deny (`*.env`, `*.pem`, `*.key`, `*.tfvars`). The model reads the whole tree, so a nested `AGENTS.md` would be an injection path.
 4. Writes the prior run for the skill to read: the state of the scan it builds on (the last complete scan for a Fresh scan, the chosen scan for a Continue scan) and the dismissed findings. See [The prior file](#the-prior-file).
-5. Runs opencode **once**, with no retry: a retry would start a 3-hour audit again.
+5. Runs opencode **once**, with no retry: a retry would start a 3-hour audit again. When the model ends its turn without writing `findings.json`, pergent asks it once more, in the same session. See [When findings.json is missing](#when-findingsjson-is-missing).
 6. Converts the skill's output files to SARIF, decides the status and delivers the envelope.
 
 ```bash
@@ -197,14 +197,44 @@ Decided in this order. The texts are exact.
 | opencode stopped because replies were cut at the max output, `findings.json` missing or bad | `failed` | the same |
 | opencode failed on its own, `findings.json` valid | `partial` | `the model run failed: <kind>` |
 | opencode failed on its own, `findings.json` missing or bad | `failed` | the same |
-| The run completed, `findings.json` missing or bad | `failed` | `findings.json is missing` or `findings.json did not pass the skill's schema check` |
+| The run completed, `findings.json` missing (also after the follow-up) or bad | `failed` | `findings.json is missing` or `findings.json did not pass the skill's schema check` |
 | The run completed, `run_status` is not `complete` | `partial` | `the skill did not mark the run complete`, plus `: <incomplete_reason>` when it matches `^[a-z0-9_]{1,64}$` |
 | The SARIF was cut to fit (bytes or count) | `partial` | `the SARIF was cut to fit the size limit` |
+| `findings.json` was written only after the [follow-up](#when-findingsjson-is-missing) | `partial` | `the report was written only after a follow-up message` |
 | Otherwise | `complete` | `""` |
 
 The causes of a scan that could not start: `the inputs are not valid` (a usage error), `the skill is not usable` (the manifest, the entry file or the report schema), `the checkout is not usable`, `the checkout could not be cleaned` (an instruction or denied file could not be deleted), `opencode is not usable` (the version check), `the work folder could not be made` and `the opencode config could not be made`. The log line before the envelope has the detail.
 
 A `partial` with no valid `findings.json` has no results, but `coverage` and `state` still hold what exists. A failed or partial scan is never `complete`.
+
+## When findings.json is missing
+
+A model can end its turn before it writes the report: it stops on its own at step 27 of 600, and `findings.json` is not there. Then pergent sends the model **one** more message, the follow-up:
+
+> You stopped before you wrote the report. Write your findings now to `<output folder>/findings.json`, in the format the skill's report-schema.json asks for. If you found nothing, write an empty list: []. Do not start the audit again.
+
+The follow-up is a new message in the same opencode session, not a new audit. It uses the same data folder, config, agent, tools and environment, so the model still has what it read and wrote. pergent passes `--continue`, and stops opencode when its output names another session. opencode starts a new session when it finds none to continue, and a new session knows nothing of the audit.
+
+pergent sends it only when all of these are true:
+
+| Rule | Why |
+|---|---|
+| The run ended on its own. A time limit, step limit, signal, token budget or failure sends nothing. | Those stops have their own status. |
+| `findings.json` is missing by the converter's own rule: not there, a link, a FIFO, a folder or too big. | A file that is there but fails the schema is the model's answer. It is not asked again. |
+| The skill's format is `cloudflare-findings`. | The message names `report-schema.json`. |
+| pergent knows the session, the token budget is not reached, and at least 1 minute of `--timeout` is left. | |
+
+The follow-up gets the time left of `--timeout`, and the steps left: the step limit less the steps used, at least 20, never more than the step limit. There is never a second follow-up. The log shows `scan: findings.json is missing after step N; asking the model once more`, and `scan: findings.json written after the follow-up` when the file is there after it.
+
+A report written after the follow-up is never `complete`, even when the skill marked the run complete. The model may have lost track of what it found, so an empty list then is not a clean scan. Its findings are kept, the status is `partial`, and the reason adds `the report was written only after a follow-up message`. When the follow-up does not end on its own:
+
+| The follow-up | `status`, `reason` |
+|---|---|
+| Is stopped by a signal or the token budget | `partial`, `cancelled` or `token budget reached` |
+| Fails or times out, and `findings.json` is there now | `partial`, by the stop table above, plus the follow-up reason |
+| Fails or times out, and `findings.json` is still missing | `failed`, `findings.json is missing`, as without a follow-up |
+
+`usage` counts both runs. The `opencode stats` read after the run covers both, since they share the data folder. The main session's count adds both runs, and so does the token budget.
 
 ## SARIF results
 
@@ -232,7 +262,7 @@ Every output file is read as hostile: a link or a FIFO in its place is read as m
 | `stats_poll` | That read failed: the numbers are from the last read during the run. |
 | `stream` | No read worked: the main session only, sub-agents missing. |
 
-Each token count is never lower than the main session's own count. A failing read is logged once.
+Each token count is never lower than the main session's own count. A failing read is logged once. With a [follow-up](#when-findingsjson-is-missing), every number counts both runs.
 
 `PERGENT_TOKEN_BUDGET` is a limit on the 5-part total (input + output + reasoning + cache read + cache write). After each read pergent takes the higher of the stats total and the main session's total, and stops opencode when it reaches the budget: the status is `partial`, `token budget reached`. The check runs when a read ends, not on each model step. A read starts every 30 seconds and can take 20 seconds, so a scan can go past the budget by what it uses in about 50 seconds.
 

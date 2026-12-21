@@ -1307,3 +1307,51 @@ func TestOpencodeE2E_ScanStatsOnALiveDatabase(t *testing.T) {
 		t.Fatal("the run did not end after the second reply")
 	}
 }
+
+// The scan's follow-up is a new prompt in the first run's session: opencode
+// continues it (--continue in the same data dir), so the model sees what it
+// did before, and no second main session is made. A data dir with no session
+// makes opencode start a new one, which the run refuses.
+func TestOpencodeE2E_ScanFollowUpContinuesSession(t *testing.T) {
+	requireOpencode(t)
+	const followMarker = "FOLLOW-UP-MESSAGE-MARKER"
+	m := newFakeModel(t, nil, "")
+	s := newScanE2E(t, m, "write")
+	res := runner.Run(context.Background(), s.options(nil))
+	requireCompleted(t, res)
+	if res.SessionID == "" {
+		t.Fatal("the first run named no session")
+	}
+
+	o := s.options(nil)
+	o.Message, o.Session = followMarker, res.SessionID
+	follow := runner.Run(context.Background(), o)
+	requireCompleted(t, follow)
+	if follow.SessionID != res.SessionID {
+		t.Errorf("the follow-up ran in session %q, want %q", follow.SessionID, res.SessionID)
+	}
+	mainReqs, _ := splitScanRequests(m.Requests())
+	if len(mainReqs) == 0 {
+		t.Fatal("the model got no request")
+	}
+	if last := mainReqs[len(mainReqs)-1].Raw; !strings.Contains(last, followMarker) || !strings.Contains(last, "scan the source") {
+		t.Errorf("the follow-up request does not hold the first prompt and the follow-up:\n%s", last)
+	}
+	stats, err := runner.ReadStats(context.Background(), s.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Sessions != 1 {
+		t.Errorf("stats %+v, want 1 session for both runs", stats)
+	}
+
+	fresh, err := runner.NewDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(fresh) })
+	o.DataDir = fresh
+	if got := runner.Run(context.Background(), o); got.Status != runner.StatusFailed || got.Cause == nil || got.Cause.Kind != runner.CauseWrongSession {
+		t.Errorf("a follow-up with no session to continue = %v, %+v; want a wrong_session failure", got.Status, got.Cause)
+	}
+}

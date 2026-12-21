@@ -54,6 +54,17 @@ const (
 	statsInterval = 30 * time.Second
 )
 
+// The follow-up: when the model ends its turn on its own and the report
+// file is missing, the scan sends it one more message in the same session.
+// Package vars so tests can change them.
+var (
+	// followUpMinTime is the least time left that a follow-up needs.
+	followUpMinTime = time.Minute
+	// followUpMinSteps is the least step limit a follow-up gets, unless the
+	// scan's own limit is lower.
+	followUpMinSteps = 20
+)
+
 // The stop reasons a scan's run context ends with. They are the envelope's
 // reason texts too.
 const (
@@ -453,18 +464,35 @@ func (s *scanner) scan(ctx context.Context) int {
 		Once: true,
 	}
 	s.logger.Printf("scan: running %s on %s, step limit %d, within %s", m.Name, s.commit, in.maxTurns, opts.Timeout.Round(time.Second))
-	res, stream, pending, last, budgetHit := s.run(ctx, opts, dataDir)
+	res, u := s.run(ctx, opts, dataDir, runUsage{})
 
-	stop, kind := scanStop(res, budgetHit)
-	stats, source := s.finalStats(pending, last, dataDir)
+	stop, kind := scanStop(res, u.budgetHit)
+	ended := res // the run whose cause the envelope reads
+	fres, fu, asked := s.followUp(ctx, m, opts, res, u, outDir, start)
+	if asked {
+		u = fu
+		switch fstop, fkind := scanStop(fres, fu.budgetHit); {
+		case fstop == scan.StopNone:
+			// It ended on its own: the files decide, as after the first run.
+		case fstop == scan.StopSignal || fstop == scan.StopBudget || !scan.ReportMissing(m, outDir):
+			// A signal or the budget stops the scan; a file written by a run
+			// that did not end on its own is never a complete scan.
+			stop, kind, ended = fstop, fkind, fres
+		default:
+			// It failed and wrote nothing: the scan ends as it would have,
+			// with the report missing.
+		}
+	}
+	stats, source := s.finalStats(u.pending, u.last, dataDir)
 	body, env := scan.Build(scan.EndInput{
 		Commit:        s.commit,
 		Stop:          stop,
 		FailKind:      kind,
-		OutputLimited: res.Cause != nil && res.Cause.OutputLimited(),
+		OutputLimited: ended.Cause != nil && ended.Cause.OutputLimited(),
 		Out:           scan.Convert(m, schema, outDir),
 		State:         scan.ReadState(m, outDir),
-		Usage:         scan.UsageFrom(stats, source, stream),
+		Usage:         scan.UsageFrom(stats, source, u.stream),
+		FollowUp:      asked,
 		Manifest:      m,
 		Categories:    in.categories, ContinueIgnored: s.continueIgnored,
 	})
@@ -722,16 +750,30 @@ type statsReply struct {
 	err   error
 }
 
+// runUsage is what a scan knows of its usage, over every run it started.
+type runUsage struct {
+	// stream is the main session's tokens, summed over the runs.
+	stream runner.Usage
+	// pending is the reply channel of a stats read still under way, nil when
+	// none; last is the last stats read that worked. A read counts the whole
+	// data dir, so every run of the scan.
+	pending chan statsReply
+	last    *runner.Stats
+	// budgetHit is set when the budget stopped the last run.
+	budgetHit bool
+}
+
 // run runs opencode once and reads the usage on every tick, one read at a
-// time. Past the token budget it stops the run with budgetReason. It
-// returns the run's result, the stream's usage, the reply channel of a read
-// still under way (nil when none) and the last stats read that worked.
-func (s *scanner) run(ctx context.Context, opts runner.Options, dataDir string) (
-	res runner.RunResult, stream runner.Usage, pending chan statsReply, last *runner.Stats, budgetHit bool) {
+// time. Past the token budget, counted with the earlier runs in u, it stops
+// the run with budgetReason. It returns the run's result and u with this
+// run added.
+func (s *scanner) run(ctx context.Context, opts runner.Options, dataDir string, u runUsage) (runner.RunResult, runUsage) {
 	var mu sync.Mutex
-	opts.OnUsage = func(u runner.Usage) {
+	base, stream := u.stream, u.stream
+	u.budgetHit = false
+	opts.OnUsage = func(total runner.Usage) {
 		mu.Lock()
-		stream = u
+		stream = base.Add(total)
 		mu.Unlock()
 	}
 	streamNow := func() runner.Usage {
@@ -746,27 +788,67 @@ func (s *scanner) run(ctx context.Context, opts runner.Options, dataDir string) 
 
 	for {
 		select {
-		case res = <-done:
-			return res, streamNow(), pending, last, budgetHit
+		case res := <-done:
+			u.stream = streamNow()
+			return res, u
 		case <-s.d.Tick:
-			if pending != nil || budgetHit {
+			if u.pending != nil || u.budgetHit {
 				continue // reads never overlap
 			}
-			pending = s.readStats(ctx, statsCallTimeout, dataDir)
-		case r := <-pending:
-			pending = nil
+			u.pending = s.readStats(ctx, statsCallTimeout, dataDir)
+		case r := <-u.pending:
+			u.pending = nil
 			if r.err != nil {
 				s.statsFailed(r.err)
 			} else {
-				last = &r.stats
+				u.last = &r.stats
 			}
-			if s.overBudget(last, streamNow()) && runCtx.Err() == nil {
+			if s.overBudget(u.last, streamNow()) && runCtx.Err() == nil {
 				s.logger.Printf("scan: the token budget of %d is reached: stopping opencode", s.in.budget)
-				budgetHit = true
+				u.budgetHit = true
 				stopRun(stopSignal{budgetReason})
 			}
 		}
 	}
+}
+
+// followUp sends the model one more message when the run ended on its own
+// (not a stop, a failure or the budget) and the report file is missing by
+// Convert's rule: "write the report now". It is a new prompt in the same
+// opencode session (same data dir, config, agent and environment), so the
+// model keeps what it did; it is not a retry of the audit. Only a
+// cloudflare-findings skill gets it, and only with a known session and at
+// least followUpMinTime left. The follow-up gets the time and the steps
+// left. asked reports whether it ran; then the result is the follow-up's and
+// u counts both runs. There is never a second follow-up.
+func (s *scanner) followUp(ctx context.Context, m scan.Manifest, opts runner.Options, res runner.RunResult, u runUsage,
+	outDir string, start time.Time) (fres runner.RunResult, fu runUsage, asked bool) {
+	left := s.in.timeout - time.Since(start)
+	if m.Output.Format != scan.FormatCloudflare || res.Status != runner.StatusCompleted || u.budgetHit ||
+		ctx.Err() != nil || res.SessionID == "" || !scan.ReportMissing(m, outDir) ||
+		s.overBudget(u.last, u.stream) || left < followUpMinTime {
+		return res, u, false
+	}
+	name := scan.ReportFile(m)
+	used := len(res.Steps)
+	s.logger.Printf("scan: %s is missing after step %d; asking the model once more", name, used)
+	opts.Message = followUpMessage(filepath.Join(outDir, name))
+	opts.Session = res.SessionID
+	opts.Timeout = left
+	opts.StepLimit = min(max(s.in.maxTurns-used, followUpMinSteps), s.in.maxTurns)
+	fres, fu = s.run(ctx, opts, opts.DataDir, u)
+	if !scan.ReportMissing(m, outDir) {
+		s.logger.Printf("scan: %s written after the follow-up", name)
+	}
+	return fres, fu, true
+}
+
+// followUpMessage is the follow-up's prompt. path is pergent's own output
+// path, joined in as text, never as a format string.
+func followUpMessage(path string) string {
+	return "You stopped before you wrote the report. Write your findings now to " + path +
+		", in the format the skill's report-schema.json asks for. " +
+		"If you found nothing, write an empty list: []. Do not start the audit again."
 }
 
 // readStats starts one stats read bounded by d and returns its reply

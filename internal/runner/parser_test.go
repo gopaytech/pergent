@@ -158,6 +158,24 @@ func TestParseOutput_TokensWithoutTotal(t *testing.T) {
 	}
 }
 
+// Every line of `opencode run --format json` names the run's session; the
+// first one that does is the transcript's.
+func TestParseOutput_SessionID(t *testing.T) {
+	if got := ParseOutput(readFixture(t, "completed.ndjson")).SessionID; got != "ses_1a2b3c4d5e6fXyZ" {
+		t.Errorf("SessionID = %q, want the fixture's session", got)
+	}
+	stdout := `{"type":"error","sessionID":"","error":{"type":"unknown","message":"x"}}
+{"type":"step_start","sessionID":"ses_b","part":{"type":"step-start"}}
+{"type":"step_finish","sessionID":"ses_c","part":{"type":"step-finish","reason":"stop"}}
+`
+	if got := ParseOutput([]byte(stdout)).SessionID; got != "ses_b" {
+		t.Errorf("SessionID = %q, want the first one named, ses_b", got)
+	}
+	if got := ParseOutput([]byte(`{"type":"step_start","part":{"type":"step-start"}}` + "\n")).SessionID; got != "" {
+		t.Errorf("SessionID = %q, want none", got)
+	}
+}
+
 func TestParseOutput_ErrorEventFields(t *testing.T) {
 	got := ParseOutput(readFixture(t, "rate_limited.ndjson"))
 	e := got.LastError()

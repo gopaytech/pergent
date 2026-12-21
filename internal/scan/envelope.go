@@ -25,8 +25,11 @@ const (
 // The fixed reason texts. Model text never goes into a reason, except the
 // incomplete reason that passes incompleteReasonRe.
 const (
-	reasonCut        = "the SARIF was cut to fit the size limit"
-	reasonNotMarked  = "the skill did not mark the run complete"
+	reasonCut       = "the SARIF was cut to fit the size limit"
+	reasonNotMarked = "the skill did not mark the run complete"
+	// reasonFollowUp is why a report written only after pergent asked for it
+	// is never complete: the model may have lost track of what it found.
+	reasonFollowUp   = "the report was written only after a follow-up message"
 	reasonStartFmt   = "the scan could not start: "
 	reasonModelFails = "the model run failed: "
 	reasonDownload   = "the source could not be downloaded"
@@ -111,6 +114,9 @@ type EndInput struct {
 	Categories []string
 	// ContinueIgnored is "" or ContinueSkillChanged.
 	ContinueIgnored string
+	// FollowUp is true when the model got the follow-up message because the
+	// report was missing. A report read then is never complete.
+	FollowUp bool
 }
 
 // UsageFrom makes the usage of a scan. s is the final or last polled stats
@@ -246,6 +252,11 @@ func build(in EndInput, lim limits) ([]byte, Envelope) {
 	default:
 		status = "failed"
 		reasons = append(reasons, reasonUnknownStop)
+	}
+
+	if in.FollowUp && useResults && status != "failed" {
+		status = "partial"
+		reasons = append(reasons, reasonFollowUp)
 	}
 
 	if useResults {
