@@ -19,6 +19,8 @@ type progressWriter struct {
 	onStep func(step int)
 	// onError, if set, is called with each error event.
 	onError func(e EventError)
+	// onSession, if set, is called with each event's session ID.
+	onSession func(id string)
 	// onUsage, if set, is called after each step_finish that reports tokens,
 	// with the running total of the attempt.
 	onUsage func(total Usage)
@@ -57,6 +59,9 @@ func (pw *progressWriter) Write(p []byte) (n int, err error) {
 }
 
 func (pw *progressWriter) formatEvent(event openCodeEvent) {
+	if pw.onSession != nil {
+		pw.onSession(event.SessionID)
+	}
 	switch event.Type {
 	case "step_start":
 		pw.step++

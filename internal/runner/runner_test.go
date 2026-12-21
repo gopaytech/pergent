@@ -205,6 +205,7 @@ func fakeOpencode(t *testing.T, attempts ...fakeAttempt) string {
 	script := fmt.Sprintf(`#!/bin/sh
 dir=%q
 last=%d
+printf '%%s\n' "$@" > "$dir/args"
 n=$(cat "$dir/count" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "$dir/count"
@@ -250,6 +251,66 @@ func TestRun_Completed(t *testing.T) {
 	got := Run(context.Background(), testOptions(time.Minute))
 	if got.Status != StatusCompleted || got.Output != fixtureReview {
 		t.Errorf("Run() = %+v, want the completed review", got)
+	}
+}
+
+// readArgs returns the arguments of the last fake opencode call.
+func readArgs(t *testing.T, countFile string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(countFile), "args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+// A run that continues a session passes --continue, and stops as soon as
+// opencode's output names another session: opencode starts a new one when it
+// finds none to continue, and that one knows nothing of the first run.
+func TestRun_ContinueSession(t *testing.T) {
+	const session = "ses_1a2b3c4d5e6fXyZ" // completed.ndjson's
+
+	t.Run("a plain run", func(t *testing.T) {
+		count := fakeOpencode(t, fakeAttempt{fixture: "completed.ndjson"})
+		got := Run(context.Background(), testOptions(time.Minute))
+		if got.Status != StatusCompleted || got.SessionID != session {
+			t.Errorf("Run() = %+v, want completed in session %s", got, session)
+		}
+		if args := readArgs(t, count); slices.Contains(args, "--continue") || slices.Contains(args, "--session") {
+			t.Errorf("args %q, want no session flag", args)
+		}
+	})
+	t.Run("the same session", func(t *testing.T) {
+		count := fakeOpencode(t, fakeAttempt{fixture: "completed.ndjson"})
+		opts := testOptions(time.Minute)
+		opts.Session = session
+		got := Run(context.Background(), opts)
+		if got.Status != StatusCompleted || got.SessionID != session {
+			t.Errorf("Run() = %+v, want completed in session %s", got, session)
+		}
+		args := readArgs(t, count)
+		i, dash := slices.Index(args, "--continue"), slices.Index(args, "--")
+		if i < 0 || dash < i || !slices.Contains(args, "--standalone") || slices.Contains(args, "--session") {
+			t.Errorf("args %q, want --standalone and --continue before --, and no --session", args)
+		}
+	})
+	for _, tt := range []struct{ name, sleep string }{{"another session", "30"}, {"another session that ends first", ""}} {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeOpencode(t, fakeAttempt{fixture: "completed.ndjson", sleep: tt.sleep})
+			opts := testOptions(time.Minute)
+			opts.Session = "ses_other"
+			start := time.Now()
+			got := Run(context.Background(), opts)
+			if time.Since(start) > 10*time.Second {
+				t.Errorf("Run() took %s, want opencode stopped at once", time.Since(start))
+			}
+			if got.Status != StatusFailed || got.Cause == nil || got.Cause.Kind != CauseWrongSession || got.Output != "" {
+				t.Fatalf("Run() = %+v, want a wrong_session failure", got)
+			}
+			if msg := got.Cause.Message(); !strings.Contains(msg, "did not continue the session") {
+				t.Errorf("Message() = %q", msg)
+			}
+		})
 	}
 }
 

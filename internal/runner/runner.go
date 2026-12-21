@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,6 +35,9 @@ type RunResult struct {
 	Steps []StepUsage
 	// ToolTotals counts the tool calls of every attempt.
 	ToolTotals ToolTotals
+	// SessionID is the opencode session of the last attempt, "" when its
+	// output named none.
+	SessionID string
 }
 
 // Options configures a skill run.
@@ -76,6 +80,12 @@ type Options struct {
 	// session with the attempt's running total of tokens. A sub-agent's
 	// tokens are not in it: opencode's output carries the main session only.
 	OnUsage func(total Usage)
+	// Session, when set, is the opencode session the run continues: the
+	// message is a new prompt in it, in the same DataDir. opencode gets
+	// --continue, which takes the newest main session of the data dir. When
+	// opencode finds none it starts a new one, so a line that names another
+	// session stops the run (CauseWrongSession).
+	Session string
 }
 
 // logPrefix returns the text written before each progress line. It is spliced
@@ -283,7 +293,7 @@ func Run(ctx context.Context, opts Options) RunResult {
 		totals = totals.Add(a.transcript.ToolTotals)
 		status, cause := classify(a, opts, time.Since(start))
 		if status == StatusCompleted {
-			return RunResult{SkillName: opts.SkillName, Status: status, Output: a.transcript.Answer, Usage: usage, Opened: a.transcript.Opened, Steps: steps, ToolTotals: totals}
+			return RunResult{SkillName: opts.SkillName, Status: status, Output: a.transcript.Answer, Usage: usage, Opened: a.transcript.Opened, Steps: steps, ToolTotals: totals, SessionID: a.transcript.SessionID}
 		}
 
 		e := a.transcript.RootError()
@@ -303,7 +313,7 @@ func Run(ctx context.Context, opts Options) RunResult {
 		}
 		if !retry {
 			cause.Attempts = n
-			return RunResult{SkillName: opts.SkillName, Status: status, Cause: cause, Usage: usage, Steps: steps, ToolTotals: totals}
+			return RunResult{SkillName: opts.SkillName, Status: status, Cause: cause, Usage: usage, Steps: steps, ToolTotals: totals, SessionID: a.transcript.SessionID}
 		}
 
 		fmt.Fprintf(os.Stderr, prefix+"  Transient error: %s\n"+prefix+"  Retrying in %s (attempt %d of %d)\n",
@@ -326,6 +336,9 @@ func runAttempt(ctx context.Context, opts Options) attempt {
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	cmd := BuildCommand(runCtx, opts.ConfigPath, opts.Files, opts.Message, opts.RepoPath)
+	if opts.Session != "" {
+		cmd.Args = continueArgs(cmd.Args)
+	}
 
 	dataDir := opts.DataDir
 	if dataDir == "" {
@@ -352,6 +365,15 @@ func runAttempt(ctx context.Context, opts Options) attempt {
 		pw.onStep = func(step int) {
 			if step == opts.StepLimit+1 {
 				fmt.Fprintf(os.Stderr, opts.logPrefix()+"  Stopping opencode: step %d is past the %d-step limit\n", step, opts.StepLimit)
+				stop()
+			}
+		}
+	}
+	var wrongSession atomic.Bool
+	if opts.Session != "" {
+		pw.onSession = func(id string) {
+			if id != "" && id != opts.Session && !wrongSession.Swap(true) {
+				fmt.Fprintf(os.Stderr, opts.logPrefix()+"  Stopping opencode: %s\n", "it did not continue the session it was asked to continue")
 				stop()
 			}
 		}
@@ -389,6 +411,10 @@ func runAttempt(ctx context.Context, opts Options) attempt {
 		runErr:      err,
 		stderrLines: stderr.lastLines(stderrTailLines),
 	}
+	// The parse also reads a last line with no newline, which the progress
+	// writer never gets.
+	a.wrongSession = wrongSession.Load() ||
+		(opts.Session != "" && a.transcript.SessionID != "" && a.transcript.SessionID != opts.Session)
 	// A deadline is a timeout; any other end of the caller's context (a
 	// signal, a cancel) is a stop that says why.
 	if ctx.Err() != nil && !a.timedOut {
@@ -417,6 +443,15 @@ func runAttempt(ctx context.Context, opts Options) attempt {
 		}
 	}
 	return a
+}
+
+// continueArgs puts --continue before the "--" that ends the flags.
+func continueArgs(args []string) []string {
+	i := slices.Index(args, "--")
+	if i < 0 {
+		i = len(args)
+	}
+	return slices.Insert(slices.Clone(args), i, "--continue")
 }
 
 // stopReasoner is a context cause that says, as a phrase, why the run was

@@ -18,8 +18,10 @@ const maxOutputLine = 16 * 1024 * 1024
 // step_start, step_finish, text, reasoning, tool_use (completed or failed tool
 // calls only) and error.
 type openCodeEvent struct {
-	Type string        `json:"type"`
-	Part *openCodePart `json:"part,omitempty"`
+	Type string `json:"type"`
+	// SessionID is the session the run prompts; every line names it.
+	SessionID string        `json:"sessionID,omitempty"`
+	Part      *openCodePart `json:"part,omitempty"`
 	// Error is decoded apart (readError), so a badly typed error value can't
 	// hide that the line is an error event.
 	Error json.RawMessage `json:"error,omitempty"`
@@ -128,6 +130,9 @@ func (u Usage) Add(o Usage) Usage {
 
 // Transcript is what pergent can observe about one opencode run.
 type Transcript struct {
+	// SessionID is the opencode session the run prompted: the first one a
+	// line names. Empty when no line names one.
+	SessionID string
 	// Answer is the model's final answer: the text of the last step, when that
 	// step finished on its own (not to call a tool) and nothing followed it.
 	// Empty when the run produced no answer.
@@ -235,6 +240,9 @@ func ParseOutput(stdout []byte) Transcript {
 				t.Errors = append(t.Errors, EventError{Name: unreadableError})
 			}
 			continue
+		}
+		if t.SessionID == "" {
+			t.SessionID = event.SessionID
 		}
 
 		switch event.Type {
