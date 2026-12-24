@@ -258,6 +258,13 @@ type Options struct {
 	// text is made inert like model text. Short, a layout and every size-limit
 	// step keep it. Empty writes nothing. Never model text.
 	HeaderNote string
+	// SummaryNote is one line of caller text, such as which linked documents
+	// were read, written in italics in the Summary block, after the summary
+	// line when there is a single one. Its whitespace, line breaks included,
+	// is collapsed to single spaces and the text is made inert like model
+	// text. Short and every size-limit step keep it; a layout with no summary
+	// block leaves it out. Empty writes nothing.
+	SummaryNote string
 	// Short leaves out the Files list and the passed and n/a checks, with no
 	// note, since nothing was cut for size. Everything else is as without it:
 	// the meta line keeps its file count and "N of M checks passed", and the
@@ -440,6 +447,11 @@ func render(skills []Skill, o Options, l layout) string {
 		switch bl.Name {
 		case BlockSummary:
 			writeSummary(&b, skills, l)
+			// Here, not in writeSummary, which returns early when a size step
+			// drops the summaries.
+			if note := wrappedText(o.SummaryNote); note != "" {
+				b.WriteString("_" + note + "_\n\n")
+			}
 		case BlockFindings:
 			writeFindings(&b, skills, o, l)
 		case BlockDismissed:
