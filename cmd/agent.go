@@ -1210,13 +1210,13 @@ func readMRDismissals(path string) ([]render.Dismissal, error) {
 // readInputFile reads one of the optional text inputs: flag names it in the
 // warning and name in the log. An empty path gives "". A review is still worth
 // running without the file, so a failure is a warning.
-func readInputFile(path, flag, name string, logger *log.Logger) string {
+func readInputFile(path, flagName, name string, logger *log.Logger) string {
 	if path == "" {
 		return ""
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		logger.Printf("warning: ignoring %s: %v", flag, err)
+		logger.Printf("warning: ignoring %s: %v", flagName, err)
 		return ""
 	}
 	logger.Printf("%s: %d bytes", name, len(data))

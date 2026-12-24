@@ -377,7 +377,7 @@ func newReviewer(ctx context.Context, req Request) (context.Context, context.Can
 	deny := req.Sandbox.Hardened
 	classifier.DeniedDeleted = func(p string) bool { return config.ReadDenied(p, deny) }
 	req.Description = changeText(req.Description)
-	req.KnowledgeBase = knowledgeText(req.KnowledgeBase)
+	req.KnowledgeBase = knowledgeText(req.KnowledgeBase, req.ContextLimit)
 	req.CIResults = ciText(req.CIResults)
 	req.SecurityFindings = securityText(req.SecurityFindings)
 	r := &reviewer{
@@ -736,12 +736,20 @@ func changeText(s string) string {
 const knowledgeFile = "knowledge-base.md"
 
 // maxKnowledgeBase is the most of the linked documents a run gets. The caller
-// cuts each document, so this is only a backstop.
+// cuts each document, so this is only a backstop. The documents take no room
+// from the batch budget on purpose: smaller batches would send them more
+// often.
 const maxKnowledgeBase = 256 << 10
 
 // knowledgeText prepares the linked documents for attaching, see cleanText.
-func knowledgeText(s string) string {
-	return cleanText(s, maxKnowledgeBase, "[The rest of the linked documents was cut.]")
+// With a context limit they are cut to the size of one batch, at 4 bytes a
+// token, so that long documents can't overflow a small window.
+func knowledgeText(s string, contextLimit int) string {
+	limit := maxKnowledgeBase
+	if contextLimit > 0 {
+		limit = min(limit, 4*diff.BatchBudget(contextLimit))
+	}
+	return cleanText(s, limit, "[The rest of the linked documents was cut.]")
 }
 
 // ciFile is the attachment that holds the CI results of the change.

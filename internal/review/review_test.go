@@ -2167,18 +2167,46 @@ func TestKnowledgeBaseKeepsBatches(t *testing.T) {
 	}
 }
 
+// With a context limit the documents are cut to the size of one batch, so
+// that they can't overflow a small window.
+func TestKnowledgeBaseCutToTheWindow(t *testing.T) {
+	const note = "\n\n[The rest of the linked documents was cut.]"
+	for name, tc := range map[string]struct{ contextLimit, want int }{
+		"small window":     {4000, 4000}, // a batch of 1000 tokens, 4 bytes each
+		"no context limit": {0, maxKnowledgeBase},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fake{}
+			f.respond = func(int, call) runner.RunResult { return completed(answer(t)) }
+			req := newRequest(t, f, patch("a/x.go", "x"))
+			req.ContextLimit = tc.contextLimit
+			req.KnowledgeBase = strings.Repeat("k", maxKnowledgeBase+1)
+
+			Run(context.Background(), req)
+			if len(f.calls) != 1 {
+				t.Fatalf("%d runs, want 1", len(f.calls))
+			}
+			got, ok := knowledgeContents(f.calls[0])
+			body, cut := strings.CutSuffix(got, note)
+			if !ok || !cut || len(body) != tc.want {
+				t.Errorf("attached %v, cut %v, %d bytes, want %d", ok, cut, len(body), tc.want)
+			}
+		})
+	}
+}
+
 func TestKnowledgeText(t *testing.T) {
 	t.Parallel()
 	const note = "\n\n[The rest of the linked documents was cut.]"
-	got := knowledgeText("a" + strings.Repeat("\u00e9", 200<<10))
+	got := knowledgeText("a"+strings.Repeat("\u00e9", 200<<10), 0)
 	body, cut := strings.CutSuffix(got, note)
 	if !cut || !utf8.ValidString(body) || len(body) != maxKnowledgeBase-1 {
 		t.Fatalf("cut %v, valid %v, %d bytes, want %d", cut, utf8.ValidString(body), len(body), maxKnowledgeBase-1)
 	}
-	if got := knowledgeText("a\x00b\x1b[31mred\x1b[0m\x07"); got != "abred" {
+	if got := knowledgeText("a\x00b\x1b[31mred\x1b[0m\x07", 0); got != "abred" {
 		t.Errorf("control bytes: %q", got)
 	}
-	if got := knowledgeText(" \n\t "); got != "" {
+	if got := knowledgeText(" \n\t ", 0); got != "" {
 		t.Errorf("blank = %q, want none", got)
 	}
 }
