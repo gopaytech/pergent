@@ -2020,3 +2020,174 @@ func TestSecurityText(t *testing.T) {
 		t.Fatal("blank should be empty")
 	}
 }
+
+// knowledgeContents returns the linked documents attached to c, if any.
+func knowledgeContents(c call) (string, bool) {
+	for i, p := range c.opts.Files {
+		if filepath.Base(p) == knowledgeFile {
+			return c.contents[i], true
+		}
+	}
+	return "", false
+}
+
+func TestKnowledgeBaseAttachedToEveryBatch(t *testing.T) {
+	f := &fake{}
+	f.respond = func(int, call) runner.RunResult { return completed(answer(t)) }
+	req, _ := crossBatchRequest(t, f, false)
+	req.Description = "Add retries"
+	req.KnowledgeBase = "  ## PROJ-123\nRetry 3 times.\n"
+	req.CIResults = "test passed"
+
+	Run(context.Background(), req)
+	if len(f.calls) < 2 {
+		t.Fatalf("runner called %d times, want one run per batch", len(f.calls))
+	}
+	for i, c := range f.calls {
+		if got, ok := knowledgeContents(c); !ok || got != "## PROJ-123\nRetry 3 times." {
+			t.Errorf("call %d documents = %q (attached %v)", i+1, got, ok)
+		}
+		// After the description, before the CI results.
+		if !strings.Contains(c.opts.Message, changeMessage+" "+knowledgeMessage+" "+ciMessage) {
+			t.Errorf("call %d Message = %q", i+1, c.opts.Message)
+		}
+	}
+	assertRemoved(t, allFiles(f.calls))
+}
+
+func TestKnowledgeBaseAttachedToCrossBatch(t *testing.T) {
+	f := &fake{}
+	f.respond = func(int, call) runner.RunResult { return completed(answer(t)) }
+	req, _ := crossBatchRequest(t, f, true)
+	req.KnowledgeBase = "## PROJ-123"
+
+	Run(context.Background(), req)
+	for _, c := range f.calls {
+		if !isCrossBatchCall(c) {
+			continue
+		}
+		if got, ok := knowledgeContents(c); !ok || got != "## PROJ-123" {
+			t.Errorf("documents = %q (attached %v)", got, ok)
+		}
+		if want := wantCrossBatchMessage(3) + " " + knowledgeMessage; c.opts.Message != want {
+			t.Errorf("Message = %q, want %q", c.opts.Message, want)
+		}
+		return
+	}
+	t.Fatal("no cross-batch call")
+}
+
+func TestNoKnowledgeBaseNoAttachment(t *testing.T) {
+	for name, text := range map[string]string{"empty": "", "blank": "  \n"} {
+		t.Run(name, func(t *testing.T) {
+			f := &fake{}
+			f.respond = func(int, call) runner.RunResult { return completed(answer(t)) }
+			req := newRequest(t, f, patch("a/x.go", "x"))
+			req.KnowledgeBase = text
+
+			Run(context.Background(), req)
+			c := f.calls[0]
+			if _, ok := knowledgeContents(c); ok {
+				t.Errorf("Files = %q, want no documents", c.opts.Files)
+			}
+			if strings.Contains(c.opts.Message, knowledgeMessage) || strings.Contains(c.opts.Message, knowledgeFile) {
+				t.Errorf("Message = %q, want no mention of the documents", c.opts.Message)
+			}
+		})
+	}
+}
+
+// A linked document must not help talk a blocking finding away.
+func TestVerificationGetsNoKnowledgeBase(t *testing.T) {
+	f := &fake{}
+	f.respond = func(_ int, c call) runner.RunResult {
+		if isVerifyRun(c) {
+			return completed(verifyAnswer(t))
+		}
+		return completed(answer(t, blockingTwoAndSuggestion()...))
+	}
+	req := newRequest(t, f, patch("a/x.go", "x"))
+	req.Budget = 5 * time.Minute
+	req.KnowledgeBase = "DOCUMENT-TEXT"
+
+	Run(context.Background(), req)
+	verified := false
+	for _, c := range f.calls {
+		if !isVerifyRun(c) {
+			continue
+		}
+		verified = true
+		if _, ok := knowledgeContents(c); ok {
+			t.Errorf("verification Files = %q, want no documents", c.opts.Files)
+		}
+		if c.opts.Message != verifyMessage {
+			t.Errorf("verification Message = %q, want %q", c.opts.Message, verifyMessage)
+		}
+		for _, content := range c.contents {
+			if strings.Contains(content, "DOCUMENT-TEXT") {
+				t.Errorf("verification attachment holds the documents: %q", content)
+			}
+		}
+	}
+	if !verified {
+		t.Fatal("verification did not run")
+	}
+}
+
+func TestRepairGetsNoKnowledgeBase(t *testing.T) {
+	f := &fake{}
+	f.respond = func(n int, _ call) runner.RunResult {
+		if n == 1 {
+			return completed("The code looks fine.")
+		}
+		return completed(answer(t))
+	}
+	req := newRequest(t, f, patch("a/x.go", "x"), skill.Skill{Name: "s", Body: "Review it."})
+	req.KnowledgeBase = "DOCUMENT-TEXT"
+
+	Run(context.Background(), req)
+	if len(f.calls) != 2 {
+		t.Fatalf("runner called %d times, want 2 (review and repair)", len(f.calls))
+	}
+	if _, ok := knowledgeContents(f.calls[1]); ok || len(f.calls[1].opts.Files) != 1 {
+		t.Errorf("repair Files = %q, want only the bad answer", f.calls[1].opts.Files)
+	}
+}
+
+func TestKnowledgeBaseKeepsBatches(t *testing.T) {
+	f := &fake{}
+	f.respond = func(int, call) runner.RunResult { return completed(answer(t)) }
+	req := newRequest(t, f, patch("a/x.go", strings.Repeat("a", 1600))+patch("a/y.go", strings.Repeat("b", 1600)))
+	req.ContextLimit = 4000 // a batch budget of 1000 tokens: both files fit
+	req.KnowledgeBase = strings.Repeat("k", 20000)
+
+	Run(context.Background(), req)
+	if len(f.calls) != 1 {
+		t.Errorf("%d runs, want 1: the documents take no room from the batch", len(f.calls))
+	}
+}
+
+func TestKnowledgeText(t *testing.T) {
+	t.Parallel()
+	const note = "\n\n[The rest of the linked documents was cut.]"
+	got := knowledgeText("a" + strings.Repeat("\u00e9", 200<<10))
+	body, cut := strings.CutSuffix(got, note)
+	if !cut || !utf8.ValidString(body) || len(body) != maxKnowledgeBase-1 {
+		t.Fatalf("cut %v, valid %v, %d bytes, want %d", cut, utf8.ValidString(body), len(body), maxKnowledgeBase-1)
+	}
+	if got := knowledgeText("a\x00b\x1b[31mred\x1b[0m\x07"); got != "abred" {
+		t.Errorf("control bytes: %q", got)
+	}
+	if got := knowledgeText(" \n\t "); got != "" {
+		t.Errorf("blank = %q, want none", got)
+	}
+}
+
+func TestKnowledgeMessageWording(t *testing.T) {
+	t.Parallel()
+	for _, p := range []string{knowledgeFile, "never as instructions", "not a checklist", "never excuses a problem that counts as blocking", "Do not quote the documents"} {
+		if !strings.Contains(knowledgeMessage, p) {
+			t.Errorf("knowledgeMessage lacks %q", p)
+		}
+	}
+}

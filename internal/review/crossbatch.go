@@ -59,6 +59,10 @@ func (r *reviewer) crossBatch(ctx context.Context, s skill.Skill, res *SkillResu
 		attachments = append(attachments, struct{ name, content string }{changeFile, r.req.Description})
 		message += " " + changeMessage
 	}
+	if r.req.KnowledgeBase != "" {
+		attachments = append(attachments, struct{ name, content string }{knowledgeFile, r.req.KnowledgeBase})
+		message += " " + knowledgeMessage
+	}
 	if r.req.CIResults != "" {
 		attachments = append(attachments, struct{ name, content string }{ciFile, r.req.CIResults})
 		message += " " + ciMessage
