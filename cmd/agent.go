@@ -55,6 +55,9 @@ type agentInputs struct {
 	// Description is the change's title and description, "" when none was
 	// given. The path is trusted; the text is the author's.
 	Description string
+	// KnowledgeBase is the documents linked from the description, "" when
+	// none were given. The path is trusted; the text is data.
+	KnowledgeBase string
 	// CIResults is the CI output from running the change, "" when none was
 	// given. The path is trusted; the text is data.
 	CIResults string
@@ -88,6 +91,9 @@ type agentInputs struct {
 	// changePath is --change-description, or $PERGENT_CHANGE_DESCRIPTION
 	// without the flag.
 	changePath string
+	// knowledgePath is --knowledge-base, or $PERGENT_KNOWLEDGE_BASE without
+	// the flag.
+	knowledgePath string
 	// ciPath is --ci-results, or $PERGENT_CI_RESULTS without the flag.
 	ciPath string
 	// securityPath is --security-findings, or $PERGENT_SECURITY_FINDINGS
@@ -131,7 +137,7 @@ func (r *reviewerFlag) Set(value string) error {
 
 // multiReviewRefused are the review inputs a multi review merge step does
 // not take.
-var multiReviewRefused = []string{"previous", "carried", "ci-results", "security-findings", "change-description", "linked-repos", "graph", "no-skill-verify"}
+var multiReviewRefused = []string{"previous", "carried", "ci-results", "security-findings", "change-description", "knowledge-base", "linked-repos", "graph", "no-skill-verify"}
 
 // ciOnlyFlags are CI-mode flags that agent mode refuses.
 var ciOnlyFlags = map[string]bool{"local": true, "platform": true, "previous-review": true, "base-branch": true}
@@ -325,6 +331,7 @@ func reviewChange(ctx context.Context, in *agentInputs, meta result.Meta, run re
 	req.Previous = in.Previous
 	req.Carried = in.Carried
 	req.Description = in.Description
+	req.KnowledgeBase = in.KnowledgeBase
 	req.CIResults = in.CIResults
 	req.SecurityFindings = in.SecurityFindings
 	req.SkipSkillVerify = in.skipSkillVerify
@@ -438,6 +445,7 @@ func parseAgent(args []string, getenv func(string) string) (agentInputs, *result
 	flags.BoolVar(&noBuiltInRules, "no-built-in-rules", false, "Leave the built-in path rules out (default: on)")
 	flags.StringVar(&builtInRules, "built-in-rules", "", "Comma-separated names of the only built-in path rules to load, such as go,yaml (default: all; $PERGENT_BUILT_IN_RULES)")
 	flags.StringVar(&in.changePath, "change-description", getenv("PERGENT_CHANGE_DESCRIPTION"), "A file holding the change's title and description, attached to the review runs as data")
+	flags.StringVar(&in.knowledgePath, "knowledge-base", getenv("PERGENT_KNOWLEDGE_BASE"), "A file of the documents linked from the change's description, attached to the review runs as data")
 	flags.StringVar(&in.linkedPath, "linked-repos", getenv("PERGENT_LINKED_REPOS"), "A JSON file [{\"name\", \"path\", \"watched\", \"can_block\", \"error\"}, ...] of linked repositories the caller cloned; they are scrubbed, and only an impact run reads them")
 	flags.BoolVar(&in.skipSkillVerify, "no-skill-verify", false, "Leave out each skill's verification run; the impact check still verifies")
 	flags.BoolVar(&in.scrub, "scrub-instructions", false, "Delete every AGENTS.md, CLAUDE.md and CONTEXT.md in --repo-path before reviewing")
@@ -502,7 +510,7 @@ func parseAgent(args []string, getenv func(string) string) (agentInputs, *result
 			}
 		}
 		// An env default is not the caller's choice for a judge Job.
-		in.changePath, in.ciPath, in.securityPath, in.linkedPath, in.graphPath = "", "", "", "", ""
+		in.changePath, in.knowledgePath, in.ciPath, in.securityPath, in.linkedPath, in.graphPath = "", "", "", "", "", ""
 		switch n := len(in.reviewerPaths); {
 		case n == 0:
 			return usage("--multi-review requires at least one --reviewer")
@@ -689,11 +697,10 @@ func prepareAgent(in *agentInputs, logger *log.Logger) *result.Error {
 		in.mrDismissals = ds
 		logger.Printf("merge request dismissals: %d", len(ds))
 	}
-	if in.changePath != "" {
-		in.Description = readChangeDescription(in.changePath, logger)
-	}
-	in.CIResults = readCIResults(in.ciPath, logger)
-	in.SecurityFindings = readSecurityFindings(in.securityPath, logger)
+	in.Description = readInputFile(in.changePath, "--change-description", "change description", logger)
+	in.KnowledgeBase = readInputFile(in.knowledgePath, "--knowledge-base", "knowledge base", logger)
+	in.CIResults = readInputFile(in.ciPath, "--ci-results", "ci results", logger)
+	in.SecurityFindings = readInputFile(in.securityPath, "--security-findings", "security findings", logger)
 	in.Graph = readGraph(in.graphPath, logger)
 	// The rule list is trusted and checked like the skills: one that can't
 	// be used stops the review, which must never run without its rules.
@@ -751,15 +758,14 @@ func gitVersionError(version string, major, minor int, err error) *result.Error 
 
 // trustedInputsOutside refuses a trusted input (--instructions, --skills-dir,
 // a path --skill, --previous, --carried, --dismissals, --change-description,
-// --ci-results, --security-findings, --linked-repos, --graph, --rules,
-// each --reviewer,
-// --mr-dismissals) that resolves to somewhere inside the checkout:
-// the change under review could have written it. A --skills-dir above the
-// checkout is refused too, since LoadDir would read the checkout's top-level
-// files as skills. So are a --result file in the checkout, where the change
-// could have planted a symlink at its .tmp file, and a $HOME or
-// $XDG_CONFIG_HOME in it, from which opencode loads its global config and
-// plugins whatever OPENCODE_DISABLE_PROJECT_CONFIG says.
+// --knowledge-base, --ci-results, --security-findings, --linked-repos,
+// --graph, --rules, each --reviewer, --mr-dismissals) that resolves to
+// somewhere inside the checkout: the change under review could have written
+// it. A --skills-dir above the checkout is refused too, since LoadDir would
+// read the checkout's top-level files as skills. So are a --result file in the
+// checkout, where the change could have planted a symlink at its .tmp file,
+// and a $HOME or $XDG_CONFIG_HOME in it, from which opencode loads its global
+// config and plugins whatever OPENCODE_DISABLE_PROJECT_CONFIG says.
 func trustedInputsOutside(root string, in *agentInputs) *result.Error {
 	if p := in.Target.Path; p != "" && p != "-" {
 		if e := resultPathError(root, p); e != nil {
@@ -812,6 +818,9 @@ func trustedInputs(in *agentInputs) []trustedInput {
 	}
 	if in.changePath != "" {
 		inputs = append(inputs, trustedInput{"--change-description", in.changePath})
+	}
+	if in.knowledgePath != "" {
+		inputs = append(inputs, trustedInput{"--knowledge-base", in.knowledgePath})
 	}
 	if in.ciPath != "" {
 		inputs = append(inputs, trustedInput{"--ci-results", in.ciPath})
@@ -1198,45 +1207,19 @@ func readMRDismissals(path string) ([]render.Dismissal, error) {
 	return ds, nil
 }
 
-// readChangeDescription reads the change's title and description. A review is
-// still worth running without them, so a failure is a warning.
-func readChangeDescription(path string, logger *log.Logger) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		logger.Printf("warning: ignoring --change-description: %v", err)
-		return ""
-	}
-	logger.Printf("change description: %d bytes", len(data))
-	return string(data)
-}
-
-// readCIResults reads the CI results the caller wrote. A review is still worth
-// running without them, so a failure is a warning.
-func readCIResults(path string, logger *log.Logger) string {
+// readInputFile reads one of the optional text inputs: flagName names it in the
+// warning and name in the log. An empty path gives "". A review is still worth
+// running without the file, so a failure is a warning.
+func readInputFile(path, flagName, name string, logger *log.Logger) string {
 	if path == "" {
 		return ""
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		logger.Printf("warning: ignoring --ci-results: %v", err)
+		logger.Printf("warning: ignoring %s: %v", flagName, err)
 		return ""
 	}
-	logger.Printf("ci results: %d bytes", len(data))
-	return string(data)
-}
-
-// readSecurityFindings reads the security findings the caller wrote. A review
-// is still worth running without them, so a failure is a warning.
-func readSecurityFindings(path string, logger *log.Logger) string {
-	if path == "" {
-		return ""
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		logger.Printf("warning: ignoring --security-findings: %v", err)
-		return ""
-	}
-	logger.Printf("security findings: %d bytes", len(data))
+	logger.Printf("%s: %d bytes", name, len(data))
 	return string(data)
 }
 

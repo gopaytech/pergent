@@ -258,6 +258,18 @@ type Options struct {
 	// text is made inert like model text. Short, a layout and every size-limit
 	// step keep it. Empty writes nothing. Never model text.
 	HeaderNote string
+	// SummaryNote is one line of caller text, such as which linked documents
+	// were read, written in italics in the Summary block, after the summary
+	// line when there is a single one. Its whitespace, line breaks included,
+	// is collapsed to single spaces. Short and every size-limit step keep it;
+	// a layout with no summary block leaves it out. Empty writes nothing.
+	//
+	// Keep it short: it is written before the findings and is never shortened.
+	// Mentions, Markdown links, images and HTML in it do nothing, but a bare
+	// URL, "*", "_" and "#123" still work, so outside text belongs in a code
+	// span. A span is kept only with a space before it and never as the first
+	// or last thing of the note.
+	SummaryNote string
 	// Short leaves out the Files list and the passed and n/a checks, with no
 	// note, since nothing was cut for size. Everything else is as without it:
 	// the meta line keeps its file count and "N of M checks passed", and the
@@ -342,7 +354,8 @@ type layout struct {
 // the next run. That is the default order; o.Layout can change the order of the
 // summary, findings, dismissed, checks and files blocks, fold or open them, or
 // leave one out (see Options.Layout). The headline, meta line, header note,
-// reason, table and failures are kept by every shrink step below.
+// summary note (in a layout with a summary block), reason, table and failures
+// are kept by every shrink step below.
 //
 // A comment over o.MaxLen is shrunk in steps until it fits: the hidden
 // findings block goes first, then the suggestions' explanations and fixes
@@ -353,10 +366,11 @@ type layout struct {
 // failures are never dropped; if they alone are over the limit, the comment is
 // cut at the limit with a note. That last cut is made on a comment in the
 // default order, whatever o.Layout says (the blocks it shows and their states
-// stay), so notes ahead of the findings can't push a blocking title past the
-// limit. With o.Short the file list and the passed and
-// n/a checks are not written at all, so their steps change nothing and leave
-// no note.
+// stay), so what a layout puts ahead of the findings can't push a blocking
+// title past the limit. o.HeaderNote and o.SummaryNote are still ahead of the
+// findings there and are never shortened, so a very long one can. With o.Short
+// the file list and the passed and n/a checks are not written at all, so their
+// steps change nothing and leave no note.
 func Comment(skills []Skill, o Options) string {
 	out := render(skills, o, layout{listLimit: -1})
 	if o.MaxLen <= 0 || len(out) <= o.MaxLen {
@@ -440,6 +454,11 @@ func render(skills []Skill, o Options, l layout) string {
 		switch bl.Name {
 		case BlockSummary:
 			writeSummary(&b, skills, l)
+			// Here, not in writeSummary, which returns early when a size step
+			// drops the summaries.
+			if note := neutralizeComments(wrappedText(o.SummaryNote)); note != "" {
+				b.WriteString("_" + note + "_\n\n")
+			}
 		case BlockFindings:
 			writeFindings(&b, skills, o, l)
 		case BlockDismissed:

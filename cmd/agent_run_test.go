@@ -598,30 +598,34 @@ func TestRunAgent_DescriptionReachesTheRun(t *testing.T) {
 	dir, base, head := agentRepo(t, nil)
 	path := filepath.Join(t.TempDir(), "change.md")
 	writeFile(t, filepath.Dir(path), "change.md", "Fix the limiter")
+	docs := filepath.Join(filepath.Dir(path), "docs.md")
+	writeFile(t, filepath.Dir(path), "docs.md", "The limiter ticket")
 	var stdout, stderr bytes.Buffer
 
 	// The run's files are removed once it returns, so read them inside it.
-	var attached []string
+	attached := map[string][]string{}
 	inner := answerRun(t)
 	run := func(ctx context.Context, opts runner.Options) runner.RunResult {
 		for _, p := range opts.Files {
-			if filepath.Base(p) == "change-description.md" {
+			if name := filepath.Base(p); name == "change-description.md" || name == "knowledge-base.md" {
 				data, err := os.ReadFile(p)
 				if err != nil {
 					t.Error(err)
 				}
-				attached = append(attached, string(data))
+				attached[name] = append(attached[name], string(data))
 			}
 		}
 		return inner(ctx, opts)
 	}
 
-	code := runAgent(context.Background(), agentArgs(dir, base, head, oneSkill(t), "--change-description", path), agentEnv(nil), &stdout, &stderr, run)
+	code := runAgent(context.Background(), agentArgs(dir, base, head, oneSkill(t), "--change-description", path, "--knowledge-base", docs), agentEnv(nil), &stdout, &stderr, run)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr:\n%s", code, stderr.String())
 	}
-	if !slices.Equal(attached, []string{"Fix the limiter"}) {
-		t.Errorf("attached = %q, want the description on the one run", attached)
+	for name, want := range map[string]string{"change-description.md": "Fix the limiter", "knowledge-base.md": "The limiter ticket"} {
+		if !slices.Equal(attached[name], []string{want}) {
+			t.Errorf("%s attached = %q, want %q on the one run", name, attached[name], want)
+		}
 	}
 }
 

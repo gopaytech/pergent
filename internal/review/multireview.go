@@ -168,8 +168,8 @@ type Reviewer struct {
 // MultiReviewRequest merges the reviewers' reviews of one change. Request
 // holds the change, the skills, the sandbox, the budget, the run limit, the
 // dismissals and the rules as for Run; its Previous, Carried, Description,
-// CIResults, Linked and Graph are unused. NoJudge runs no model: the
-// findings are merged by file, line and title.
+// KnowledgeBase, CIResults, SecurityFindings, Linked and Graph are unused.
+// NoJudge runs no model: the findings are merged by file, line and title.
 type MultiReviewRequest struct {
 	Request
 	Reviewers []Reviewer
