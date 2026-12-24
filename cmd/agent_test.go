@@ -1696,3 +1696,90 @@ func TestParseAgent_MultiReviewRefusesSecurityFindings(t *testing.T) {
 		t.Errorf("securityPath = %q, want it cleared", in.securityPath)
 	}
 }
+
+func TestParseAgent_KnowledgeBaseFromEnv(t *testing.T) {
+	t.Parallel()
+	sha := strings.Repeat("a", 40)
+	args := []string{"--repo-path", "/r", "--base", sha, "--head", sha, "--skills-dir", "/s", "--result", "-"}
+	env := agentEnv(map[string]string{"PERGENT_KNOWLEDGE_BASE": "/env/kb.md"})
+
+	in, e := parseAgent(args, env)
+	if e != nil {
+		t.Fatalf("parseAgent() error: %+v", e)
+	}
+	if in.knowledgePath != "/env/kb.md" {
+		t.Errorf("knowledgePath = %q, want the PERGENT_KNOWLEDGE_BASE path", in.knowledgePath)
+	}
+	in, e = parseAgent(append(args, "--knowledge-base", "/flag/kb.md"), env)
+	if e != nil {
+		t.Fatalf("parseAgent() error: %+v", e)
+	}
+	if in.knowledgePath != "/flag/kb.md" {
+		t.Errorf("knowledgePath = %q, want the flag to win", in.knowledgePath)
+	}
+}
+
+func TestPrepareAgent_KnowledgeBase(t *testing.T) {
+	t.Parallel()
+	repo, base, head := agentRepo(t, nil)
+	dir := t.TempDir()
+	writeFile(t, dir, "kb.md", "# Docs\n")
+
+	in := mustParse(t, agentArgs(repo, base, head, oneSkill(t), "--knowledge-base", filepath.Join(dir, "kb.md")))
+	logger, logs := bufferLog()
+	if e := prepareAgent(&in, logger); e != nil {
+		t.Fatalf("prepareAgent() error: %+v", e)
+	}
+	if want := "# Docs\n"; in.KnowledgeBase != want {
+		t.Errorf("KnowledgeBase = %q, want %q", in.KnowledgeBase, want)
+	}
+	if !strings.Contains(logs.String(), "knowledge base: 7 bytes") {
+		t.Errorf("logged %q, want the size", logs.String())
+	}
+}
+
+func TestPrepareAgent_KnowledgeBaseMissing(t *testing.T) {
+	t.Parallel()
+	repo, base, head := agentRepo(t, nil)
+	logger, logs := bufferLog()
+	in := mustParse(t, agentArgs(repo, base, head, oneSkill(t), "--knowledge-base", filepath.Join(t.TempDir(), "missing.md")))
+	if e := prepareAgent(&in, logger); e != nil {
+		t.Fatalf("prepareAgent() error: %+v, want the review to go on without it", e)
+	}
+	if in.KnowledgeBase != "" {
+		t.Errorf("KnowledgeBase = %q, want none", in.KnowledgeBase)
+	}
+	if !strings.Contains(logs.String(), "warning: ignoring --knowledge-base:") {
+		t.Errorf("no warning logged: %q", logs.String())
+	}
+}
+
+func TestPrepareAgent_KnowledgeBaseInsideRepo(t *testing.T) {
+	t.Parallel()
+	repo, base, head := agentRepo(t, nil)
+	writeFile(t, repo, "inside/kb.md", "x\n")
+	defer os.RemoveAll(filepath.Join(repo, "inside"))
+	in := mustParse(t, agentArgs(repo, base, head, oneSkill(t), "--knowledge-base", filepath.Join(repo, "inside", "kb.md")))
+	e := prepareAgent(&in, quietLog)
+	if e == nil || e.Code != result.CodeUsage || !strings.Contains(e.Message, "--knowledge-base") {
+		t.Errorf("prepareAgent() error = %+v, want a usage error naming --knowledge-base", e)
+	}
+}
+
+func TestParseAgent_MultiReviewRefusesKnowledgeBase(t *testing.T) {
+	t.Parallel()
+	args := append(multiArgs("--multi-review", "--reviewer", "a.json", "--knowledge-base"), "x")
+	_, e := parseAgent(args, agentEnv(nil))
+	if e == nil || e.Code != result.CodeUsage || e.Message != "--knowledge-base can't be used with --multi-review" {
+		t.Errorf("error = %+v", e)
+	}
+	// An env default is cleared, not refused.
+	env := agentEnv(map[string]string{"PERGENT_KNOWLEDGE_BASE": "/env/kb.md"})
+	in, e := parseAgent(multiArgs("--multi-review", "--reviewer", "a.json", "--mr-dismissals", "m.json"), env)
+	if e != nil {
+		t.Fatalf("env default: error = %+v", e)
+	}
+	if in.knowledgePath != "" {
+		t.Errorf("knowledgePath = %q, want it cleared", in.knowledgePath)
+	}
+}
