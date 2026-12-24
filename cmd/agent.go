@@ -1207,7 +1207,7 @@ func readMRDismissals(path string) ([]render.Dismissal, error) {
 	return ds, nil
 }
 
-// readInputFile reads one of the optional text inputs: flag names it in the
+// readInputFile reads one of the optional text inputs: flagName names it in the
 // warning and name in the log. An empty path gives "". A review is still worth
 // running without the file, so a failure is a warning.
 func readInputFile(path, flagName, name string, logger *log.Logger) string {
