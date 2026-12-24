@@ -102,3 +102,30 @@ func TestSummaryNoteSurvivesShortAndLimit(t *testing.T) {
 		summaryNoteLine(t, c)
 	}
 }
+
+// Outside text in a note goes in a code span, which keeps its "_" and "#".
+func TestSummaryNoteCodeSpan(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ note, want string }{
+		"spans are kept": {
+			"read 2 docs: `PROJ-1`, `My_doc`. 1 failed.",
+			"_read 2 docs: `PROJ-1`, `My_doc`. 1 failed._",
+		},
+		"no span right after a bracket": {
+			"read 1 doc (`PROJ-1`). 1 failed.",
+			"_read 1 doc (\\`PROJ-1\\`). 1 failed._",
+		},
+		"a span can't hold a comment or a layout tag": {
+			"read `a <!-- b` and `</details>` today.",
+			"_read `a &lt;!-- b` and `&lt;/details>` today._",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := Comment([]Skill{layoutSkill("code-review")}, Options{SummaryNote: tc.note})
+			if !strings.Contains(c, "\n"+tc.want+"\n\n") {
+				t.Errorf("want the line %q in:\n%s", tc.want, c)
+			}
+		})
+	}
+}
