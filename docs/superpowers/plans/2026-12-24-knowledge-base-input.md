@@ -150,7 +150,7 @@ git commit -m "feat(review): attach the documents linked from a change"
 
 **Interfaces:**
 - Consumes: `review.Request.KnowledgeBase string` (Task 1).
-- Produces: flag `--knowledge-base`, default `$PERGENT_KNOWLEDGE_BASE`; `agentInputs.KnowledgeBase string`, `agentInputs.knowledgePath string`; `func readKnowledgeBase(path string, logger *log.Logger) string`.
+- Produces: flag `--knowledge-base`, default `$PERGENT_KNOWLEDGE_BASE`; `agentInputs.KnowledgeBase string`, `agentInputs.knowledgePath string`; `func readInputFile(path, flag, name string, logger *log.Logger) string`, one reader for the four optional text inputs.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -171,7 +171,7 @@ Expected: a build failure, `in.knowledgePath undefined`.
 
 - [ ] **Step 3: Implement**
 
-Add the input at each place of finding 1. The help text: `A file of the documents linked from the change's description, attached to the review runs as data`. `reviewChange` copies it to the request.
+Add the input at each place of finding 1. `readChangeDescription`, `readCIResults` and `readSecurityFindings` are three copies of one body today. Replace them with `readInputFile` (an empty path gives ""), and use it for the new input too. Their log lines stay as they are. The help text: `A file of the documents linked from the change's description, attached to the review runs as data`. `reviewChange` copies it to the request.
 
 - [ ] **Step 4: Run the tests again**
 
