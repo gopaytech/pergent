@@ -109,7 +109,7 @@ metadata:
   name: review-7f3a9c
 spec:
   backoffLimit: 0
-  # --timeout (10m) + 2 minutes to finish and deliver + allowance for the clone
+  # --timeout (10m) + 3 minutes to finish and deliver + allowance for the clone
   activeDeadlineSeconds: 900
   template:
     spec:

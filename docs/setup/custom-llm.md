@@ -10,3 +10,5 @@ export OPENCODE_BASE_URL=https://your-proxy.example.com/v1
 
 pergent --local --skill code-review
 ```
+
+With `--compaction`, opencode can compact early only when it knows the model's sizes. For a model it does not know, set `--context-limit` and `--output-limit` too (see [Configuration](../reference/configuration.md)).
