@@ -92,12 +92,11 @@ type Cause struct {
 
 	// no_answer details. OutputUnread is set when the parse stopped at a line
 	// over the limit, so the rest of the output was never read.
-	OutputUnread      bool
-	FinishReason      string
-	EndedMidStep      bool
-	Compacted         bool
-	CompactedAtTokens int
-	CompactedAtStep   int
+	// Compactions is how many times opencode compacted the context.
+	OutputUnread bool
+	FinishReason string
+	EndedMidStep bool
+	Compactions  int
 }
 
 // Message describes the cause in one or two sentences, suitable for the
@@ -106,6 +105,9 @@ func (c Cause) Message() string {
 	var msg string
 	switch c.Kind {
 	case CauseContextOverflow:
+		if (EventError{Name: c.ErrorName}).compactionError() {
+			return "The model's context was full, and opencode could not summarize it."
+		}
 		// The request that overflows fails before its step starts, so Steps
 		// counts the steps that came before it.
 		if c.LastStepTokens > 0 {
@@ -185,9 +187,9 @@ func (c Cause) Message() string {
 		case c.OutputUnread:
 			msg = fmt.Sprintf("opencode's output has a line over %d MB, which pergent does not read. It stopped reading after %s, so the rest of the run, including any review, was not seen.",
 				maxOutputLine>>20, plural(c.Steps, "step"))
-		case c.Compacted:
-			msg = fmt.Sprintf("opencode compacted the context at %s tokens after %s, and the run ended before the model produced a review.",
-				FormatInt(c.CompactedAtTokens), plural(c.CompactedAtStep, "step"))
+		case c.Compactions > 0:
+			msg = fmt.Sprintf("opencode compacted the context %s, and the run ended before the model produced a review.",
+				plural(c.Compactions, "time"))
 		case c.FinishReason == "length":
 			msg = fmt.Sprintf("The model's answer was cut off at its output token limit %s (finish reason: length).", c.atStep())
 		case c.EndedMidStep:
@@ -299,6 +301,22 @@ type attempt struct {
 	// wrongSession is set when the output named another session than
 	// Options.Session.
 	wrongSession bool
+	// ended is when the process ended, before the session was read.
+	ended time.Time
+	// compaction is what the session says about compactions, when
+	// Options.Compaction asks for it.
+	compaction Compaction
+}
+
+// rootError is the error that best explains why the attempt failed, or nil.
+// When a summary fails while opencode recovers from an overflow, opencode
+// reports the overflow only, so the summary's own error comes from the session.
+func (a attempt) rootError() *EventError {
+	e := a.transcript.RootError()
+	if f := a.compaction.Failure; e != nil && e.contextFull() && f != nil && f.Name != unreadableError {
+		return f
+	}
+	return e
 }
 
 // classify turns one attempt into a result. elapsed is the time since the
@@ -332,13 +350,13 @@ func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
 
 	// opencode reports provider and session failures as error events and then
 	// exits 1. They take precedence: the process exit adds nothing.
-	if e := t.RootError(); e != nil {
+	if e := a.rootError(); e != nil {
 		c := base
 		c.ErrorName = e.errorLabel()
 		c.ErrorMessage = e.errorText()
 		c.StatusCode = e.StatusCode
 		c.Kind = CauseOpencodeError
-		if e.ContextOverflow() {
+		if e.contextFull() {
 			c.Kind = CauseContextOverflow
 		} else {
 			// A stop on a fallback-class error (runAttempt) does not end the
@@ -347,7 +365,7 @@ func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
 			c.ProviderStatus = e.StatusCode
 		}
 		for _, other := range t.Errors {
-			if other != *e {
+			if other != *e && other != *t.RootError() {
 				c.OtherErrors = append(c.OtherErrors, other.describe())
 			}
 		}
@@ -402,9 +420,7 @@ func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
 	c.Kind = CauseNoAnswer
 	c.FinishReason = t.LastFinishReason
 	c.EndedMidStep = t.InStep
-	c.Compacted = t.Compacted
-	c.CompactedAtTokens = t.CompactedAtTokens
-	c.CompactedAtStep = t.CompactedAtStep
+	c.Compactions = a.compaction.Count
 	return StatusFailed, &c
 }
 

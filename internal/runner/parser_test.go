@@ -13,8 +13,6 @@ import (
 
 const fixtureReview = "## Review\n\n- **[service/handler.go:42]** The error from `Save` is discarded, so a failed write still returns 200.\n\nNo other issues found."
 
-const compactionContinue = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
-
 func readFixture(t *testing.T, name string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("testdata", name))
@@ -32,14 +30,11 @@ func TestParseOutput_Fixtures(t *testing.T) {
 		lastTokens     int
 		finishReason   string
 		inStep         bool
-		compacted      bool
 		errorName      string
 		lastTool       string
 		lastToolTarget string
 	}{
 		{fixture: "completed.ndjson", answer: fixtureReview, steps: 4, lastTokens: 45000, finishReason: "stop", lastTool: "read", lastToolTarget: "/builds/repo/service/handler.go"},
-		{fixture: "compacted_no_answer.ndjson", steps: 5, lastTokens: 98000, finishReason: "stop", compacted: true, lastTool: "grep", lastToolTarget: "/builds/repo/service"},
-		{fixture: "compacted_then_answer.ndjson", answer: fixtureReview, steps: 4, lastTokens: 8000, finishReason: "stop", compacted: true, lastTool: "grep", lastToolTarget: "/builds/repo/service"},
 		{fixture: "context_overflow.ndjson", steps: 6, lastTokens: 156000, finishReason: "tool-calls", inStep: true, errorName: "provider.invalid-request", lastTool: "read", lastToolTarget: "/builds/repo/service/handler.go"},
 		{fixture: "rate_limited.ndjson", steps: 2, lastTokens: 14000, finishReason: "tool-calls", inStep: true, errorName: "provider.rate-limit", lastTool: "read", lastToolTarget: "/builds/repo/service/handler.go"},
 		{fixture: "step_limit.ndjson", answer: "Maximum steps for this agent have been reached. So far I read service/handler.go. Remaining: check callers of Save.", steps: 3, lastTokens: 40000, finishReason: "stop", lastTool: "grep", lastToolTarget: "/builds/repo/service"},
@@ -67,9 +62,6 @@ func TestParseOutput_Fixtures(t *testing.T) {
 			if got.InStep != tt.inStep {
 				t.Errorf("InStep = %v, want %v", got.InStep, tt.inStep)
 			}
-			if got.Compacted != tt.compacted {
-				t.Errorf("Compacted = %v, want %v", got.Compacted, tt.compacted)
-			}
 			var errName string
 			if e := got.LastError(); e != nil {
 				errName = e.Name
@@ -84,29 +76,9 @@ func TestParseOutput_Fixtures(t *testing.T) {
 	}
 }
 
-// The bug this guards against: after compacting, opencode injects a synthetic
-// user message, and posting the last text event posted that message as the review.
-func TestParseOutput_NeverReturnsSyntheticText(t *testing.T) {
-	for _, fixture := range []string{"compacted_no_answer.ndjson", "compacted_then_answer.ndjson", "real_compacted_no_answer.ndjson", "real_compacted_then_answer.ndjson"} {
-		got := ParseOutput(readFixture(t, fixture))
-		if strings.Contains(got.Answer, "Continue if you have next steps") {
-			t.Errorf("%s: Answer is opencode's synthetic message: %q", fixture, got.Answer)
-		}
-	}
-}
-
-func TestParseOutput_CompactionPoint(t *testing.T) {
-	got := ParseOutput(readFixture(t, "compacted_no_answer.ndjson"))
-	// The last step before the synthetic message is opencode's summary; the
-	// step before it is the one that filled the context.
-	if got.CompactedAtTokens != 87000 || got.CompactedAtStep != 4 {
-		t.Errorf("compacted at %d tokens / step %d, want 87000 / 4", got.CompactedAtTokens, got.CompactedAtStep)
-	}
-}
-
 func TestParseOutput_SyntheticTextInsideStepIgnored(t *testing.T) {
 	stdout := `{"type":"step_start","part":{"type":"step-start"}}
-{"type":"text","part":{"type":"text","text":"` + compactionContinue + `","synthetic":true}}
+{"type":"text","part":{"type":"text","text":"Go on with the review.","synthetic":true}}
 {"type":"step_finish","part":{"type":"step-finish","reason":"stop","tokens":{"input":10,"output":5}}}
 `
 	if got := ParseOutput([]byte(stdout)); got.Answer != "" {
@@ -469,7 +441,7 @@ func TestParseOutput_ToolBeforeAnyStep(t *testing.T) {
 }
 
 func TestParseOutput_PerStepSumsToUsage(t *testing.T) {
-	for _, f := range []string{"completed", "compacted_no_answer", "compacted_then_answer", "context_overflow", "rate_limited", "step_limit", "timeout", "no_answer", "output_length"} {
+	for _, f := range []string{"completed", "context_overflow", "rate_limited", "step_limit", "timeout", "no_answer", "output_length"} {
 		t.Run(f, func(t *testing.T) {
 			got := ParseOutput(readFixture(t, f+".ndjson"))
 			if len(got.PerStep) != got.Steps {

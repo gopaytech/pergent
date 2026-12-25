@@ -29,32 +29,6 @@ func TestClassify_Fixtures(t *testing.T) {
 			status:  StatusCompleted,
 		},
 		{
-			name:    "compaction then answer is still the model's answer",
-			fixture: "compacted_then_answer.ndjson",
-			status:  StatusCompleted,
-		},
-		{
-			name:    "compaction without answer",
-			fixture: "compacted_no_answer.ndjson",
-			status:  StatusFailed,
-			kind:    CauseNoAnswer,
-			message: "opencode compacted the context at 87,000 tokens after 4 steps, and the run ended before the model produced a review.",
-		},
-		{
-			// Captured from opencode 1.19.4 with compaction on: the run's last
-			// text event is the synthetic "Continue if you have next steps..."
-			name:    "compaction without answer from a real run",
-			fixture: "real_compacted_no_answer.ndjson",
-			status:  StatusFailed,
-			kind:    CauseNoAnswer,
-			message: "opencode compacted the context at 12,300 tokens after 1 step, and the run ended before the model produced a review.",
-		},
-		{
-			name:    "compaction then answer from a real run",
-			fixture: "real_compacted_then_answer.ndjson",
-			status:  StatusCompleted,
-		},
-		{
 			name:    "context overflow",
 			fixture: "context_overflow.ndjson",
 			attempt: attempt{runErr: exit1, exitCode: 1},

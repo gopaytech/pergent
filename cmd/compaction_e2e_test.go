@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -31,7 +30,8 @@ import (
 //     template", with no status.
 //   - In the recovery from an overflow, a failed summary is not reported: the
 //     error event is the overflow that started it, even when the summary failed
-//     on a quota. Only the export shows the summary's own error.
+//     on a quota. Only the export shows the summary's own error, and
+//     runner.Run takes the cause from there.
 //   - No event of `opencode run --format json` tells that a compaction ran.
 //   - `opencode stats` does not count a summary's tokens, and neither do the
 //     step_finish events. The export has them on the compaction message.
@@ -114,6 +114,7 @@ func compactionReview(t *testing.T, m *fakeModel, o config.OpenCodeOptions) runn
 	return runner.Options{
 		SkillName: "review", ConfigPath: cfg, Message: "review the change", RepoPath: repo,
 		Timeout: 3 * time.Minute, StepLimit: 20, ContextLimit: o.ContextLimit, DataDir: dataDir,
+		Compaction: o.Compaction,
 	}
 }
 
@@ -181,6 +182,10 @@ func requireContinued(t *testing.T, m *fakeModel, res runner.RunResult, out []by
 	if res.SessionID == "" {
 		t.Fatal("the run named no session")
 	}
+	// A scan does not ask the runner to read its session.
+	if c := res.Compaction; c != nil && (c.Count != n || c.Unread || c.Failure != nil) {
+		t.Errorf("compaction = %+v, want %d and no failure", c, n)
+	}
 	for line := range bytes.Lines(out) {
 		var event struct {
 			SessionID string `json:"sessionID"`
@@ -221,28 +226,6 @@ func TestOpencodeE2E_CompactsAndContinues(t *testing.T) {
 	})
 }
 
-// exportSession runs `opencode session export` on a run's data directory, from
-// an empty directory and with the closed environment runner.ReadStats uses.
-func exportSession(t *testing.T, dataDir, session string) []byte {
-	t.Helper()
-	work := t.TempDir()
-	cmd := exec.Command("opencode", "session", "export", "--standalone", session)
-	cmd.Dir = work
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "TMPDIR=" + os.Getenv("TMPDIR"),
-		"PWD=" + work, "XDG_DATA_HOME=" + dataDir, "XDG_STATE_HOME=" + t.TempDir(),
-		"OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_PROJECT_CONFIG=true",
-		"OPENCODE_CONFIG_PROJECT_DISABLE=true", "OPENCODE_DISABLE_CLAUDE_CODE=true",
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("opencode session export: %v\n%s", err, stderr.String())
-	}
-	return out
-}
-
 // The export is the only place that shows a compaction and its tokens.
 func TestOpencodeE2E_ExportShowsCompaction(t *testing.T) {
 	requireOpencode(t)
@@ -251,31 +234,14 @@ func TestOpencodeE2E_ExportShowsCompaction(t *testing.T) {
 	res, _ := runCompaction(t, o)
 	requireCompleted(t, res)
 
-	var export struct {
-		Messages []struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
-			Tokens struct {
-				Input  int `json:"input"`
-				Output int `json:"output"`
-			} `json:"tokens"`
-		} `json:"messages"`
+	summary := runner.Usage{Input: fakeSummaryInput, Output: fakeSummaryOutput}
+	want := runner.Compaction{Count: 1, Usage: summary}
+	got, err := runner.ReadCompactions(context.Background(), o.DataDir, res.SessionID)
+	if err != nil || got != want {
+		t.Errorf("ReadCompactions() = %+v, %v; want %+v", got, err, want)
 	}
-	if err := json.Unmarshal(exportSession(t, o.DataDir, res.SessionID), &export); err != nil {
-		t.Fatalf("the export is not JSON: %v", err)
-	}
-	compactions := 0
-	for _, msg := range export.Messages {
-		if msg.Type != "compaction" {
-			continue
-		}
-		compactions++
-		if msg.Status != "completed" || msg.Tokens.Input != fakeSummaryInput || msg.Tokens.Output != fakeSummaryOutput {
-			t.Errorf("compaction = %+v, want completed with %d in and %d out", msg, fakeSummaryInput, fakeSummaryOutput)
-		}
-	}
-	if compactions != 1 {
-		t.Errorf("the export has %d compaction messages, want 1", compactions)
+	if res.Compaction == nil || *res.Compaction != want {
+		t.Errorf("the run's compaction = %+v, want %+v", res.Compaction, want)
 	}
 
 	// 4 steps: 100, 100 and 95000 for the reads, 100 for the answer. The
@@ -284,9 +250,16 @@ func TestOpencodeE2E_ExportShowsCompaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := runner.Usage{Input: 95300, Output: 80}
-	if stats.Steps != 4 || stats.Tokens != want || res.Usage != want {
-		t.Errorf("stats = %d steps, %+v and the run's usage %+v; want 4 steps and %+v for both", stats.Steps, stats.Tokens, res.Usage, want)
+	var steps runner.Usage
+	for _, s := range res.Steps {
+		steps = steps.Add(s.Usage)
+	}
+	wantSteps := runner.Usage{Input: 95300, Output: 80}
+	if stats.Steps != 4 || stats.Tokens != wantSteps || steps != wantSteps {
+		t.Errorf("stats = %d steps, %+v and the run's steps %+v; want 4 steps and %+v for both", stats.Steps, stats.Tokens, steps, wantSteps)
+	}
+	if want := wantSteps.Add(summary); res.Usage != want {
+		t.Errorf("the run's usage = %+v, want %+v with the summary", res.Usage, want)
 	}
 }
 
@@ -343,7 +316,40 @@ func TestOpencodeE2E_CompactionFails(t *testing.T) {
 		if c.ProviderClass != runner.ClassQuota || c.ErrorName != "provider.quota" || c.StatusCode != 429 {
 			t.Errorf("cause = %+v, want provider.quota, status 429, class quota", c)
 		}
+		requireQuotaFailure(t, res)
 	})
+}
+
+// requireQuotaFailure checks that the session shows one summary that failed on
+// the quota, also after pergent stopped opencode.
+func requireQuotaFailure(t *testing.T, res runner.RunResult) {
+	t.Helper()
+	c := res.Compaction
+	if c == nil || c.Count != 0 || c.Unread || c.Usage != (runner.Usage{}) ||
+		c.Failure == nil || c.Failure.Name != "provider.quota" || c.Failure.StatusCode != 429 {
+		t.Errorf("compaction = %+v, want none completed and a provider.quota failure", c)
+	}
+}
+
+// opencode reports only the overflow when the summary that should recover from
+// it fails. pergent takes the summary's own error from the export, so the run
+// has the class that lets the caller move to another model.
+func TestOpencodeE2E_OverflowSummaryQuota(t *testing.T) {
+	requireOpencode(t)
+	m := newCompactionModel(t, false)
+	m.overflows = 1
+	m.summaryStatus = 429
+	res, out := runCompaction(t, compactionReview(t, m, config.OpenCodeOptions{Compaction: true}))
+
+	if errs := runner.ParseOutput(out).Errors; len(errs) != 1 || !errs[0].ContextOverflow() {
+		t.Errorf("opencode's error events = %+v, want the overflow only", errs)
+	}
+	c := res.Cause
+	if res.Status != runner.StatusFailed || c == nil || c.Kind != runner.CauseOpencodeError ||
+		c.ProviderClass != runner.ClassQuota || c.ProviderStatus != 429 || c.ErrorName != "provider.quota" {
+		t.Errorf("run = %v, %+v; want failed with opencode_error, class quota", res.Status, c)
+	}
+	requireQuotaFailure(t, res)
 }
 
 // With compaction off, the default, an overflow ends the run and opencode asks
@@ -355,8 +361,8 @@ func TestOpencodeE2E_CompactionOff(t *testing.T) {
 	o := compactionReview(t, m, config.OpenCodeOptions{})
 	res, _ := runCompaction(t, o)
 	requireOverflow(t, res)
-	if m.Summaries() != 0 {
-		t.Errorf("summaries = %d, want 0", m.Summaries())
+	if m.Summaries() != 0 || res.Compaction != nil {
+		t.Errorf("summaries = %d, compaction %+v; want 0 and nil", m.Summaries(), res.Compaction)
 	}
 }
 

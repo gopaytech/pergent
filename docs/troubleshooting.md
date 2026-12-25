@@ -54,8 +54,13 @@ export OPENCODE_BASE_URL=https://your-proxy.example.com/v1
 
 The diff, skill instructions and the files the agent read no longer fit in the model's context. Either:
 - Use a model with a larger context window
+- Set `--compaction` (or `PERGENT_COMPACTION=true`), so opencode writes a summary of a full context and the run continues. The summary costs tokens and can lose details
 - Lower `--max-turns`, so the agent reads less before answering
 - If opencode doesn't know your model's limits (custom `OPENCODE_BASE_URL`), set `--context-limit` to the real window. Set `--output-limit` too. Set both limits, or neither: opencode ignores its own value for a limit that is written as 0
+
+## `The model's context was full, and opencode could not summarize it`
+
+`--compaction` is on, but opencode did not get a summary it can use, so the run failed. A model that does not follow opencode's summary format can cause this. Use another model, or one with a larger context window.
 
 ## `the model's replies were cut at the max output: set Max output on the model entry`
 

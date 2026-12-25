@@ -2296,6 +2296,10 @@ func TestRunWithAfterSummary(t *testing.T) {
 				t.Fatalf("calls = %d, runs = %d, want a batch and its repair", len(f.calls), len(res[0].Runs))
 			}
 			for i, c := range f.calls {
+				// The runner reads the session only where the config compacts.
+				if want := tt.compaction && !tt.ownModel; c.opts.Compaction != want {
+					t.Errorf("run %d: Options.Compaction = %v, want %v", i, c.opts.Compaction, want)
+				}
 				if tt.ownModel {
 					if got := res[0].Runs[i].PromptBytes; got != len(s.Prompt()) {
 						t.Errorf("run %d: PromptBytes = %d, want %d", i, got, len(s.Prompt()))

@@ -167,17 +167,27 @@ func TestBuildCommand_MultipleFiles(t *testing.T) {
 	}
 }
 
-// fakeOpencode puts an `opencode` script on PATH that replays fixtures. Call n
-// of the script uses attempts[n-1] (the last entry repeats). It returns the
-// file that counts how often the script ran.
+// fakeAttempt is what one run of the fake opencode does.
 type fakeAttempt struct {
 	fixture string // testdata file to print on stdout
 	stdout  string // literal stdout, used when fixture is empty
 	stderr  string
 	code    int
 	sleep   string // seconds to hang after printing, to trigger the timeout
+	// export is what `opencode session export` prints after this attempt. ""
+	// makes it fail with fakeExportError on stderr.
+	export string
+	// exportFIFO, when set, is a named pipe the export opens before it hangs.
+	exportFIFO string
 }
 
+const fakeExportError = "EXPORT-ERROR-TEXT"
+
+// fakeOpencode puts an `opencode` script on PATH that replays fixtures. Call n
+// of the script uses attempts[n-1] (the last entry repeats). It returns the
+// file that counts how often the script ran, exports not included. Beside it,
+// "seen" has the arguments, the directory and the environment of the last
+// call, and "exports" a line for each export.
 func fakeOpencode(t *testing.T, attempts ...fakeAttempt) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -201,10 +211,26 @@ func fakeOpencode(t *testing.T, attempts ...fakeAttempt) string {
 		if a.sleep != "" {
 			os.WriteFile(prefix+".sleep", []byte(a.sleep), 0644)
 		}
+		if a.export != "" {
+			os.WriteFile(prefix+".export", []byte(a.export), 0644)
+		}
+		if a.exportFIFO != "" {
+			os.WriteFile(prefix+".fifo", []byte(a.exportFIFO), 0644)
+		}
 	}
 	script := fmt.Sprintf(`#!/bin/sh
 dir=%q
 last=%d
+{ echo "ARGS $*"; echo "PWD $(pwd) $PWD"; echo "FILES $(ls -A)"; env; } > "$dir/seen"
+if [ "$1" = session ]; then
+  n=$(cat "$dir/count" 2>/dev/null || echo 1)
+  [ "$n" -gt "$last" ] && n=$last
+  echo "$*" >> "$dir/exports"
+  [ -f "$dir/$n.fifo" ] && echo opened > "$(cat "$dir/$n.fifo")" && exec sleep 30
+  [ -f "$dir/$n.export" ] && exec cat "$dir/$n.export"
+  echo %s >&2
+  exit 1
+fi
 printf '%%s\n' "$@" > "$dir/args"
 n=$(cat "$dir/count" 2>/dev/null || echo 0)
 n=$((n+1))
@@ -214,7 +240,7 @@ echo "$n" > "$dir/count"
 cat "$dir/$n.err" >&2
 [ -f "$dir/$n.sleep" ] && exec sleep "$(cat "$dir/$n.sleep")"
 exit "$(cat "$dir/$n.code")"
-`, dir, len(attempts))
+`, dir, len(attempts), fakeExportError)
 	bin := filepath.Join(dir, "bin")
 	os.Mkdir(bin, 0755)
 	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0755); err != nil {
@@ -232,6 +258,13 @@ func runCount(t *testing.T, countFile string) int {
 	}
 	n, _ := strconv.Atoi(strings.TrimSpace(string(data)))
 	return n
+}
+
+// exportCount is how often the fake opencode exported a session.
+func exportCount(t *testing.T, countFile string) int {
+	t.Helper()
+	data, _ := os.ReadFile(filepath.Join(filepath.Dir(countFile), "exports"))
+	return strings.Count(string(data), "\n")
 }
 
 func testOptions(timeout time.Duration) Options {
@@ -311,18 +344,6 @@ func TestRun_ContinueSession(t *testing.T) {
 				t.Errorf("Message() = %q", msg)
 			}
 		})
-	}
-}
-
-func TestRun_CompactedWithoutAnswerFails(t *testing.T) {
-	fakeOpencode(t, fakeAttempt{fixture: "compacted_no_answer.ndjson"})
-
-	got := Run(context.Background(), testOptions(time.Minute))
-	if got.Status != StatusFailed || got.Cause.Kind != CauseNoAnswer || !got.Cause.Compacted {
-		t.Fatalf("Run() = %+v, want a failed run caused by compaction", got)
-	}
-	if got.Output != "" {
-		t.Errorf("Output = %q, want empty: nothing from a failed run is a review", got.Output)
 	}
 }
 

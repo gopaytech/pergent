@@ -1193,10 +1193,10 @@ func (r *reviewer) runWith(ctx context.Context, s skill.Skill, label, prompt str
 		files = append([]string{p}, files...)
 		message += " " + promptMessage
 	}
-	// The step and context limits only apply when pergent wrote the config.
-	stepLimit, ctxLimit := 0, 0
+	// The limits and compaction only apply when pergent wrote the config.
+	stepLimit, ctxLimit, compaction := 0, 0, false
 	if configPath != "" {
-		stepLimit, ctxLimit = r.req.MaxTurns, r.req.ContextLimit
+		stepLimit, ctxLimit, compaction = r.req.MaxTurns, r.req.ContextLimit, r.req.Compaction
 	}
 	run := r.req.Run(ctx, runner.Options{
 		SkillName:    s.Name,
@@ -1211,6 +1211,7 @@ func (r *reviewer) runWith(ctx context.Context, s skill.Skill, label, prompt str
 		ContextLimit: ctxLimit,
 		ExcludeEnv:   excludeEnv,
 		LogPrefix:    logPrefix,
+		Compaction:   compaction,
 	})
 	recordRun(ctx, label, len(opts.Prompt), files, run)
 	return run, nil
