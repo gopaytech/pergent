@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopaytech/pergent/internal/config"
 	"github.com/gopaytech/pergent/internal/runner"
 	"github.com/gopaytech/pergent/internal/scan"
 )
@@ -423,6 +424,42 @@ func TestScanCompactionReachesTheConfig(t *testing.T) {
 	}
 	if !cfg.Compaction.Auto {
 		t.Error("compaction.auto = false, want true")
+	}
+}
+
+// With compaction on, the agent prompt ends with the scan's task, which a
+// summary does not replace.
+func TestScanPromptAfterSummary(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(strconv.FormatBool(on), func(t *testing.T) {
+			scanEnv(t, nil)
+			repo, _ := scanClone(t, nil)
+			var prompt string
+			f := &fakeScan{files: allFixtures, check: func(o runner.Options) {
+				data, err := os.ReadFile(filepath.Join(filepath.Dir(o.ConfigPath), config.PromptFileName))
+				if err != nil {
+					t.Errorf("prompt: %v", err)
+				}
+				prompt = string(data)
+			}}
+			st := newScanTest()
+			args := []string{"--repo-path", repo, "--skill", scanSkillDir(t), "--result", resultFile(t),
+				"--compaction=" + strconv.FormatBool(on)}
+			if code := runScan(context.Background(), args, st.deps(f.run(t), fixedStats(1))); code != 0 {
+				t.Fatalf("exit %d; stderr:\n%s", code, st.stderr.String())
+			}
+			const entry = "Audit the target.\n" // scanSkillDir's SKILL.md
+			want := entry
+			if on {
+				if task := "Output directory: " + f.out + "."; !strings.Contains(prompt, task) {
+					t.Errorf("the prompt does not hold %q", task)
+				}
+				want = entry + "\n" + config.AfterSummarySection(f.seen.Message, nil, config.ScanSummaryRule) + "\n"
+			}
+			if prompt != want {
+				t.Errorf("prompt =\n%s\nwant\n%s", prompt, want)
+			}
+		})
 	}
 }
 

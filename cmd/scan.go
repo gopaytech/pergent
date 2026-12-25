@@ -443,9 +443,17 @@ func (s *scanner) scan(ctx context.Context) int {
 		return s.setupFailed(causeWork, err.Error())
 	}
 	defer os.RemoveAll(dataDir)
+	task := m.TaskLine(scan.TaskValues{Skill: in.skillDir, Target: root, Commit: s.commit,
+		Output: outDir, Prior: pr.Run,
+		Categories: in.categories, ChangedFiles: pr.ChangedFiles})
+	prompt := string(entry)
+	if in.compaction {
+		// A summary drops the task message, not the agent prompt.
+		prompt = strings.TrimRight(prompt, "\n") + "\n\n" + config.AfterSummarySection(task, nil, config.ScanSummaryRule) + "\n"
+	}
 	cfgPath, cleanup, err := config.GenerateScanConfig(config.ScanOptions{
 		MaxSteps: in.maxTurns, SubagentSteps: in.subTurns,
-		ContextLimit: in.contextLimit, OutputLimit: in.outputLimit, Prompt: string(entry),
+		ContextLimit: in.contextLimit, OutputLimit: in.outputLimit, Prompt: prompt,
 		Compaction: in.compaction,
 		Tools:      m.Tools, OutputDir: outDir, SkillDir: in.skillDir,
 	})
@@ -461,10 +469,8 @@ func (s *scanner) scan(ctx context.Context) int {
 	opts := runner.Options{
 		SkillName:  m.Name,
 		ConfigPath: cfgPath,
-		Message: m.TaskLine(scan.TaskValues{Skill: in.skillDir, Target: root, Commit: s.commit,
-			Output: outDir, Prior: pr.Run,
-			Categories: in.categories, ChangedFiles: pr.ChangedFiles}),
-		RepoPath: root,
+		Message:    task,
+		RepoPath:   root,
 		// The download counts against --timeout.
 		Timeout:    max(in.timeout-time.Since(start), time.Second),
 		StepLimit:  in.maxTurns,

@@ -7,12 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gopaytech/pergent/internal/config"
+	"github.com/gopaytech/pergent/internal/review"
 	"github.com/gopaytech/pergent/internal/runner"
 )
 
@@ -354,5 +357,67 @@ func TestOpencodeE2E_CompactionOff(t *testing.T) {
 	requireOverflow(t, res)
 	if m.Summaries() != 0 {
 		t.Errorf("summaries = %d, want 0", m.Summaries())
+	}
+}
+
+// attachedDiffLine is the list line of the agent prompt that names the
+// attached diff.
+var attachedDiffLine = regexp.MustCompile(`(?m)^- (".*diff\.patch")$`)
+
+// After a summary the model sees neither its message nor the attached files.
+// pergent's agent prompt still names them, and the sandbox lets the agent read
+// the diff again.
+func TestOpencodeE2E_AgentCompacts(t *testing.T) {
+	requireOpencode(t)
+	read := func(path string) []fakeCall {
+		return []fakeCall{{Name: "read", Args: map[string]any{"path": path}}}
+	}
+	m := newFakeModel(t, [][]fakeCall{read("b.go"), read("a.go"), read("b.go")}, "")
+	// The turns count from 0 again after a summary, so the context fills on
+	// turn 2: the run after the summary ends before it gets there.
+	m.promptTokens = map[int]int{2: 95000}
+	var diffPath string
+	m.afterSummary = func(_ int, r fakeRequest) []fakeCall {
+		if r.Turn > 0 {
+			return nil
+		}
+		line := attachedDiffLine.FindStringSubmatch(r.System)
+		if line == nil {
+			t.Errorf("the system prompt after the summary names no diff:\n%s", r.System)
+			return nil
+		}
+		var err error
+		if diffPath, err = strconv.Unquote(line[1]); err != nil {
+			t.Errorf("the diff's path %s: %v", line[1], err)
+		}
+		return read(diffPath)
+	}
+	useFakeModel(t, m)
+	repo, base, head := e2eRepo(t, map[string]string{"b.go": "package a\n\n// DIFF-MARKER\n"})
+
+	res, stderr := runAgentE2E(t, repo, base, head, "--compaction", "--output-limit", "8000")
+
+	if len(res.Skills) != 1 || res.Skills[0].Verdict != string(review.NoBlockingIssues) {
+		t.Errorf("skills = %+v, want one with no_blocking_issues\nstderr:\n%s", res.Skills, stderr)
+	}
+	if n := m.Summaries(); n != 1 {
+		t.Fatalf("summaries = %d, want 1", n)
+	}
+	var after []fakeRequest
+	for _, r := range m.Requests() {
+		if len(r.Tools) > 0 && strings.Contains(r.Raw, summaryMarker(1)) {
+			after = append(after, r)
+		}
+	}
+	if len(after) != 2 {
+		t.Fatalf("requests with tools after the summary = %d, want the read and the answer", len(after))
+	}
+	// The diff's added line, which b.go itself does not hold.
+	const added = "+// DIFF-MARKER"
+	if strings.Contains(after[0].Raw, added) {
+		t.Error("the request after the summary still holds the diff, so reading it again proves nothing")
+	}
+	if got := after[1].ToolResults["call_s1_0_0"]; !strings.Contains(got, added) {
+		t.Errorf("the read of %s gave %q, want the diff", diffPath, got)
 	}
 }

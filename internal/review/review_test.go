@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gopaytech/pergent/internal/config"
 	"github.com/gopaytech/pergent/internal/diff"
 	"github.com/gopaytech/pergent/internal/finding"
 	"github.com/gopaytech/pergent/internal/runner"
@@ -2250,5 +2251,75 @@ func TestKnowledgeMessageWording(t *testing.T) {
 		if !strings.Contains(knowledgeMessage, p) {
 			t.Errorf("knowledgeMessage lacks %q", p)
 		}
+	}
+}
+
+// Every run of a review with compaction carries its own message and attached
+// files in the agent prompt, which a summary does not replace.
+func TestRunWithAfterSummary(t *testing.T) {
+	for _, tt := range []struct {
+		name                           string
+		compaction, hardened, ownModel bool
+	}{
+		{name: "off"},
+		{name: "off, hardened", hardened: true},
+		{name: "on", compaction: true},
+		{name: "on, hardened", compaction: true, hardened: true},
+		// No config is generated, so there is no agent prompt to add to.
+		{name: "on, opencode's own config", compaction: true, ownModel: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := skill.Skill{Name: "s", Body: "Review it."}
+			var prompts []string
+			f := &fake{}
+			f.respond = func(n int, c call) runner.RunResult {
+				if !tt.ownModel {
+					prompts = append(prompts, readPrompt(t, c.opts.ConfigPath))
+				}
+				if n == 1 {
+					return completed("no block") // a repair run follows
+				}
+				return completed(answer(t))
+			}
+			req := newRequest(t, f, patch("cmd/a.go", "x"), s)
+			req.Compaction = tt.compaction
+			if tt.hardened {
+				req.Sandbox = Sandbox{Hardened: true}
+			}
+			if tt.ownModel {
+				t.Setenv("OPENCODE_PROVIDER", "")
+			}
+
+			res := Run(context.Background(), req)
+
+			if len(f.calls) != 2 || len(res[0].Runs) != 2 {
+				t.Fatalf("calls = %d, runs = %d, want a batch and its repair", len(f.calls), len(res[0].Runs))
+			}
+			for i, c := range f.calls {
+				if tt.ownModel {
+					if got := res[0].Runs[i].PromptBytes; got != len(s.Prompt()) {
+						t.Errorf("run %d: PromptBytes = %d, want %d", i, got, len(s.Prompt()))
+					}
+					continue
+				}
+				want := s.Prompt()
+				if tt.compaction {
+					if len(c.opts.Files) == 0 {
+						t.Fatalf("run %d has no attached file", i)
+					}
+					want = strings.TrimRight(want, "\n") + "\n\n" +
+						config.AfterSummarySection(c.opts.Message, c.opts.Files, config.ReviewSummaryRule) + "\n"
+				}
+				if tt.hardened {
+					want = strings.TrimRight(want, "\n") + "\n\n" + wantUntrusted + "\n"
+				}
+				if prompts[i] != want {
+					t.Errorf("run %d: prompt =\n%s\nwant\n%s", i, prompts[i], want)
+				}
+				if got := res[0].Runs[i].PromptBytes; got != len(want) {
+					t.Errorf("run %d: PromptBytes = %d, want %d", i, got, len(want))
+				}
+			}
+		})
 	}
 }

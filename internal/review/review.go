@@ -1136,10 +1136,17 @@ func (r *reviewer) runWith(ctx context.Context, s skill.Skill, label, prompt str
 		RepoPath:     r.req.RepoPath,
 		Linked:       mode.linked,
 	}
+	// A summary drops the message and the attached files of the run, not the
+	// agent prompt. Without a generated config there is no agent prompt.
+	if opts.Compaction && config.GeneratesConfig() {
+		section := config.AfterSummarySection(message, files, config.ReviewSummaryRule)
+		opts.Prompt = strings.TrimRight(opts.Prompt, "\n") + "\n\n" + section + "\n"
+	}
 	var logPrefix string
 	var excludeEnv []string
 	if sb.Hardened {
-		opts.Prompt = strings.TrimRight(prompt, "\n") + "\n\n" + untrustedSection + "\n"
+		// After the section above, so the untrusted rules stay last.
+		opts.Prompt = strings.TrimRight(opts.Prompt, "\n") + "\n\n" + untrustedSection + "\n"
 		opts.ExplicitInstructions = true
 		opts.Instructions = sb.Instructions
 		if mode.noInstructions {
