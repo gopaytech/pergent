@@ -3,11 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -159,46 +155,20 @@ func TestRunAgent_CheckDeletedDeleteOnly(t *testing.T) {
 	}
 }
 
-// main passes the setting to the review in CI mode. It runs in a process of
-// its own against a fake GitLab and a stub opencode that copies the diff.patch
-// it is given.
+// main passes the setting to the review in CI mode. The stub opencode copies
+// the diff.patch it is given.
 func TestMain_CheckDeletedInPlatformMode(t *testing.T) {
-	if root := os.Getenv("PERGENT_TEST_CHECKDELETED_REPO"); root != "" {
-		os.Args = append([]string{"pergent", "--platform", "gitlab", "--skill", "code-review", "--repo-path", root},
-			strings.Fields(os.Getenv("PERGENT_TEST_CHECKDELETED_ARGS"))...)
-		main()
-		return
-	}
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/user"):
-			fmt.Fprint(w, `{"id":1}`)
-		case strings.HasSuffix(r.URL.Path, "/diffs"):
-			fmt.Fprint(w, `[{"old_path":"a.go","new_path":"a.go","diff":"@@ -1 +1 @@\n-a\n+b\n"},`+
-				`{"old_path":"gone.go","new_path":"gone.go","deleted_file":true,"diff":"@@ -1 +0,0 @@\n-x\n"}]`)
-		case r.Method == http.MethodPost:
-			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{"id":2}`)
-		default:
-			fmt.Fprint(w, `[]`)
-		}
-	}))
-	defer srv.Close()
-
-	stubDir := t.TempDir()
-	record := filepath.Join(stubDir, "diff.txt")
+	record := filepath.Join(t.TempDir(), "diff.txt")
 	script := "#!/bin/sh\nprev=\n" +
 		"for a in \"$@\"; do\n" +
 		"  if [ \"$prev\" = --file ] && [ \"$(basename \"$a\")\" = diff.patch ]; then cat \"$a\" >> \"" + record + "\"; fi\n" +
 		"  prev=$a\n" +
 		"done\n"
-	bin := filepath.Join(stubDir, "bin")
-	if err := os.Mkdir(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+	run := platformMain(t, "CHECKDELETED",
+		`[{"old_path":"a.go","new_path":"a.go","diff":"@@ -1 +1 @@\n-a\n+b\n"},`+
+			`{"old_path":"gone.go","new_path":"gone.go","deleted_file":true,"diff":"@@ -1 +0,0 @@\n-x\n"}]`, script)
+	if run == nil {
+		return
 	}
 
 	for _, tt := range []struct {
@@ -207,30 +177,12 @@ func TestMain_CheckDeletedInPlatformMode(t *testing.T) {
 	}{
 		{"default", "", "", false},
 		{"flag on", "--check-deleted", "", true},
-		{"env on", "", "PERGENT_CHECK_DELETED=true", true},
-		{"flag off beats env on", "--check-deleted=false", "PERGENT_CHECK_DELETED=true", false},
+		{"env on", "", "true", true},
+		{"flag off beats env on", "--check-deleted=false", "true", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			os.Remove(record)
-			cmd := exec.Command(os.Args[0], "-test.run=^TestMain_CheckDeletedInPlatformMode$")
-			cmd.Env = append(os.Environ(),
-				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"PERGENT_TEST_CHECKDELETED_REPO="+t.TempDir(),
-				"PERGENT_TEST_CHECKDELETED_ARGS="+tt.args,
-				"PERGENT_CHECK_DELETED=",
-				"GITLAB_TOKEN=test-token",
-				"CI_SERVER_URL="+srv.URL,
-				"CI_PROJECT_ID=1",
-				"CI_MERGE_REQUEST_IID=1",
-				"OPENCODE_PROVIDER=anthropic",
-				"OPENCODE_MODEL=claude-sonnet-4",
-			)
-			if tt.env != "" {
-				cmd.Env = append(cmd.Env, tt.env)
-			}
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("main() failed: %v\n%s", err, out)
-			}
+			run(t, tt.args, "PERGENT_CHECK_DELETED="+tt.env)
 			got, _ := os.ReadFile(record)
 			if !strings.Contains(string(got), "+++ b/a.go") {
 				t.Fatalf("the run got diff.patch %q, want a.go in it", got)
