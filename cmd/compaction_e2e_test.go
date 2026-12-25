@@ -265,6 +265,41 @@ func TestOpencodeE2E_ExportShowsCompaction(t *testing.T) {
 	}
 }
 
+// A container can have a read-only home. A run works there when both XDG
+// directories are set, so the reads of its session must work too.
+func TestOpencodeE2E_ReadsWithAReadOnlyHome(t *testing.T) {
+	requireOpencode(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+	home := os.Getenv("HOME")
+	if err := os.Chmod(home, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(home, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+
+	m := newCompactionModel(t, true)
+	o := compactionReview(t, m, compactionOn)
+	res, _ := runCompaction(t, o)
+	requireCompleted(t, res)
+	got, err := runner.ReadCompactions(context.Background(), o.DataDir, res.SessionID)
+	if err != nil || got.Count != 1 {
+		t.Errorf("ReadCompactions() = %+v, %v; want 1 compaction", got, err)
+	}
+	if res.Compaction == nil || *res.Compaction != got {
+		t.Errorf("the run's compaction = %+v, want %+v", res.Compaction, got)
+	}
+	stats, err := runner.ReadStats(context.Background(), o.DataDir)
+	if err != nil || stats.Steps != 4 {
+		t.Errorf("ReadStats() = %+v, %v; want 4 steps", stats, err)
+	}
+}
+
 // requireOverflow checks that the run failed on the provider's overflow.
 func requireOverflow(t *testing.T, res runner.RunResult) {
 	t.Helper()

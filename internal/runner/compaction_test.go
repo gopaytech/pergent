@@ -31,7 +31,10 @@ const (
 	compactionRefused = `{"type":"compaction","status":"failed","error":{"type":"compaction.failed","message":"Compaction summary did not match the required template"},"tokens":{"input":7100,"output":320,"reasoning":0,"cache":{"read":0,"write":0}}}`
 )
 
-const compactionFailedMessage = "The model's context was full, and opencode could not summarize it."
+const (
+	compactionFailedMessage  = "The model's context was full, and opencode could not summarize it."
+	compactionRefusedMessage = compactionFailedMessage + " compaction.failed: Compaction summary did not match the required template."
+)
 
 // sameCompaction compares two values, with what Failure points to.
 func sameCompaction(a, b Compaction) bool {
@@ -102,8 +105,7 @@ func TestCompactionAdd(t *testing.T) {
 
 func TestReadCompactionsCommand(t *testing.T) {
 	count := fakeOpencode(t, fakeAttempt{export: string(readFixture(t, "session_export.json"))})
-	t.Setenv("OPENCODE_API_KEY", "secret-key")
-	t.Setenv("GITLAB_TOKEN", "secret-token")
+	setCallerEnv(t)
 	data := t.TempDir()
 
 	got, err := ReadCompactions(context.Background(), data, "ses_abc")
@@ -252,8 +254,16 @@ func TestRunCompaction(t *testing.T) {
 		if got.Status != StatusCompleted || got.Output != fixtureReview || got.Usage != completed {
 			t.Errorf("Run() = %+v, want the completed review", got)
 		}
-		if log := read(); !strings.Contains(log, "[review 1/1]   Warning: could not check if the context was compacted\n") || strings.Contains(log, fakeExportError) {
-			t.Errorf("stderr = %q, want the warning and no text from opencode", log)
+		if log := read(); !strings.Contains(log, "[review 1/1]   Warning: could not check if the context was compacted: opencode session failed: exit status 1\n") || strings.Contains(log, fakeExportError) {
+			t.Errorf("stderr = %q, want the warning with the reason and no text from opencode", log)
+		}
+	})
+	t.Run("an export it can't parse", func(t *testing.T) {
+		read := captureStderr(t)
+		got, _ := run(t, context.Background(), nil, fakeAttempt{fixture: "completed.ndjson", export: `{"messages":[{"type":"SECRETBODY" SECRETBODY`})
+		check(t, got, Compaction{Unread: true})
+		if log := read(); !strings.Contains(log, "compacted: opencode's session export is not valid JSON\n") || strings.Contains(log, "SECRETBODY") {
+			t.Errorf("stderr = %q, want the reason and no text of the export", log)
 		}
 	})
 	t.Run("no session id", func(t *testing.T) {
@@ -382,7 +392,7 @@ func TestRunHiddenSummaryFailure(t *testing.T) {
 		{"server error", exportJSON(`{"type":"compaction","status":"failed","error":{"type":"provider.internal","message":"mock internal error","status":500}}`),
 			CauseOpencodeError, ClassNone, 500,
 			"opencode reported provider.internal (HTTP 500): mock internal error. Gave up after 2 attempts.", 2},
-		{"summary not accepted", exportJSON(compactionRefused), CauseContextOverflow, ClassNone, 0, compactionFailedMessage, 1},
+		{"summary not accepted", exportJSON(compactionRefused), CauseContextOverflow, ClassNone, 0, compactionRefusedMessage, 1},
 		{"another overflow", exportJSON(`{"type":"compaction","status":"failed","error":{"type":"provider.invalid-request","message":"prompt is too long: 9 tokens","status":400}}`),
 			CauseContextOverflow, ClassNone, 0, overflow, 1},
 		{"unreadable error", exportJSON(`{"type":"compaction","status":"failed"}`), CauseContextOverflow, ClassNone, 0, overflow, 1},
@@ -424,9 +434,13 @@ func TestClassifyCompactionError(t *testing.T) {
 		message     string
 	}{
 		{"summary not accepted", `{"type":"compaction.failed","message":"Compaction summary did not match the required template"}`,
+			CauseContextOverflow, ClassNone, compactionRefusedMessage},
+		{"summary cut at the max output", `{"type":"compaction.failed","message":"Compaction summary reached the output token limit"}`,
+			CauseContextOverflow, ClassNone, compactionFailedMessage + " compaction.failed: Compaction summary reached the output token limit."},
+		{"no reason", `{"type":"compaction.failed"}`,
 			CauseContextOverflow, ClassNone, compactionFailedMessage},
 		{"interrupted", `{"type":"compaction.interrupted","message":"Compaction was interrupted"}`,
-			CauseContextOverflow, ClassNone, compactionFailedMessage},
+			CauseContextOverflow, ClassNone, compactionFailedMessage + " compaction.interrupted: Compaction was interrupted."},
 		{"quota", `{"type":"provider.quota","message":"You exceeded your current quota.","status":429}`,
 			CauseOpencodeError, ClassQuota, "opencode reported provider.quota (HTTP 429): You exceeded your current quota."},
 	} {
@@ -454,8 +468,19 @@ func TestCauseMessage_NoAnswerAfterCompaction(t *testing.T) {
 	}
 }
 
+// setCallerEnv sets variables that a command requireClosedCommand checks must
+// not get from its caller.
+func setCallerEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("OPENCODE_API_KEY", "secret-key")
+	t.Setenv("GITLAB_TOKEN", "secret-token")
+	t.Setenv("HTTPS_PROXY", "http://proxy.example.com")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+}
+
 // requireClosedCommand checks the last call of a fake opencode: its arguments,
-// no key or token, and an empty directory of its own.
+// no key, token or proxy, and empty directories of its own.
 func requireClosedCommand(t *testing.T, countFile, args, dataDir string) {
 	t.Helper()
 	out, err := os.ReadFile(filepath.Join(filepath.Dir(countFile), "seen"))
@@ -467,14 +492,30 @@ func requireClosedCommand(t *testing.T, countFile, args, dataDir string) {
 		t.Errorf("args line = %q, want %q", lines[0], args)
 	}
 	for _, l := range lines {
-		if strings.HasPrefix(l, "OPENCODE_API_KEY") || strings.HasPrefix(l, "GITLAB_TOKEN") {
-			t.Errorf("env holds %q, want no key or token", strings.SplitN(l, "=", 2)[0])
+		if strings.HasPrefix(l, "OPENCODE_API_KEY") || strings.HasPrefix(l, "GITLAB_TOKEN") || strings.HasPrefix(l, "HTTPS_PROXY") {
+			t.Errorf("env holds %q, want no key, token or proxy", strings.SplitN(l, "=", 2)[0])
 		}
 	}
 	for _, want := range []string{"XDG_DATA_HOME=" + dataDir, "OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_PROJECT_CONFIG=true", "OPENCODE_CONFIG_PROJECT_DISABLE=true", "OPENCODE_DISABLE_CLAUDE_CODE=true"} {
 		if !slices.Contains(lines, want) {
 			t.Errorf("env has no %s", want)
 		}
+	}
+	// The config and cache directories are empty ones of its own, in its state
+	// directory: the caller's HOME can be read-only, and its config is not for
+	// this command.
+	state := envValues(lines, "XDG_STATE_HOME")
+	if len(state) != 1 || !strings.HasPrefix(filepath.Base(state[0]), config.StateDirPrefix) {
+		t.Fatalf("XDG_STATE_HOME = %q, want one directory of its own", state)
+	}
+	for _, name := range []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME"} {
+		dir := envValues(lines, name)
+		if len(dir) != 1 || filepath.Dir(dir[0]) != state[0] || !slices.Contains(lines, "EMPTY "+dir[0]) {
+			t.Errorf("%s = %q, want one empty directory in %s", name, dir, state[0])
+		}
+	}
+	if _, err := os.Stat(state[0]); !os.IsNotExist(err) {
+		t.Errorf("%s after the command: %v, want it removed", state[0], err)
 	}
 	// cwd and PWD are one empty directory of its own, not the caller's.
 	cwd, _ := os.Getwd()

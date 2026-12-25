@@ -54,13 +54,18 @@ export OPENCODE_BASE_URL=https://your-proxy.example.com/v1
 
 The diff, skill instructions and the files the agent read no longer fit in the model's context. Either:
 - Use a model with a larger context window
-- Set `--compaction` (or `PERGENT_COMPACTION=true`), so opencode writes a summary of a full context and the run continues. The summary costs tokens and can lose details
+- Set `--compaction` (or `PERGENT_COMPACTION=true`), so opencode writes a summary of a full context and the run continues. The summary costs tokens and can lose details. opencode can compact early only when it knows the model's sizes, so for a model it does not know, set `--context-limit` and `--output-limit` too (see [Configuration](reference/configuration.md))
 - Lower `--max-turns`, so the agent reads less before answering
 - If opencode doesn't know your model's limits (custom `OPENCODE_BASE_URL`), set `--context-limit` to the real window. Set `--output-limit` too. Set both limits, or neither: opencode ignores its own value for a limit that is written as 0
 
 ## `The model's context was full, and opencode could not summarize it`
 
-`--compaction` is on, but opencode did not get a summary it can use, so the run failed. A model that does not follow opencode's summary format can cause this. Use another model, or one with a larger context window.
+`--compaction` is on, but opencode did not get a summary it can use, so the run failed. The message ends with opencode's reason:
+
+- `Compaction summary reached the output token limit`: the summary was cut at the max output. When `--output-limit` (or `PERGENT_OUTPUT_LIMIT`) is lower than the model's real max output, set a higher value. When it is not set, set it to the real max output, together with `--context-limit`. In pergent.sh, both limits are on the model entry. When the limit is already the real max output, use another model
+- `Compaction summary did not match the required template`: the model did not follow opencode's summary format. Use another model
+
+For any other reason, use another model, or one with a larger context window.
 
 ## `the model's replies were cut at the max output: set Max output on the model entry`
 

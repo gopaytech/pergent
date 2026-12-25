@@ -118,15 +118,15 @@ func (c Cause) Message() string {
 	var msg string
 	switch c.Kind {
 	case CauseContextOverflow:
-		if (EventError{Name: c.ErrorName}).compactionError() {
-			return "The model's context was full, and opencode could not summarize it."
-		}
+		switch {
+		case EventError{Name: c.ErrorName}.compactionError():
+			msg = "The model's context was full, and opencode could not summarize it."
 		// The request that overflows fails before its step starts, so Steps
 		// counts the steps that came before it.
-		if c.LastStepTokens > 0 {
+		case c.LastStepTokens > 0:
 			msg = fmt.Sprintf("The model's context window overflowed after %s: the last completed step used %s tokens (limit: %s).",
 				plural(c.Steps, "step"), FormatInt(c.LastStepTokens), c.contextLimitText())
-		} else {
+		default:
 			msg = fmt.Sprintf("The model's context window overflowed on the first request: the skill prompt, diff and instructions alone exceed it (limit: %s).", c.contextLimitText())
 		}
 		if c.ErrorMessage != "" {

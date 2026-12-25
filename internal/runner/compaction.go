@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/gopaytech/pergent/internal/redact"
 )
 
 // Compaction is what opencode's saved session says about compactions. The
@@ -214,7 +216,7 @@ func readAttempt(caller context.Context, opts Options, dataDir, sessionID string
 	}
 	c, err := ReadCompactions(ctx, dataDir, sessionID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, opts.logPrefix()+"  Warning: %s\n", "could not check if the context was compacted")
+		fmt.Fprintf(os.Stderr, opts.logPrefix()+"  Warning: could not check if the context was compacted: %s\n", redact.String(err.Error()))
 		return Compaction{Unread: true}
 	}
 	return c

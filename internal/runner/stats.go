@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 
 	"github.com/gopaytech/pergent/internal/config"
@@ -130,7 +131,9 @@ func ReadStats(ctx context.Context, dataDir string) (Stats, error) {
 // readSaved runs an opencode command that reads what a run saved in dataDir,
 // and returns its output, at most limit bytes. The command reads the database
 // file itself (args must have --standalone: no background service), from an
-// empty directory, with no key and no token in its environment.
+// empty directory, with no key and no token in its environment. It gets empty
+// config and cache directories too: opencode creates both at the start, and
+// HOME can be read-only. No error holds text that opencode printed.
 func readSaved(ctx context.Context, dataDir string, limit int, args ...string) ([]byte, error) {
 	name := "opencode " + args[0]
 	work, err := os.MkdirTemp("", config.TempPrefix+args[0]+"-")
@@ -143,6 +146,12 @@ func readSaved(ctx context.Context, dataDir string, limit int, args ...string) (
 		return nil, err
 	}
 	defer os.RemoveAll(state)
+	configHome, cacheHome := filepath.Join(state, "config"), filepath.Join(state, "cache")
+	for _, dir := range []string{configHome, cacheHome} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("creating a directory of %s: %w", name, err)
+		}
+	}
 
 	cmd := exec.CommandContext(ctx, "opencode", args...)
 	cmd.Dir = work
@@ -162,6 +171,8 @@ func readSaved(ctx context.Context, dataDir string, limit int, args ...string) (
 		"PWD="+work,
 		"XDG_DATA_HOME="+dataDir,
 		"XDG_STATE_HOME="+state,
+		"XDG_CONFIG_HOME="+configHome,
+		"XDG_CACHE_HOME="+cacheHome,
 		"OPENCODE_DISABLE_AUTOUPDATE=true",
 		"OPENCODE_DISABLE_PROJECT_CONFIG=true",
 		"OPENCODE_CONFIG_PROJECT_DISABLE=true",

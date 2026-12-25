@@ -187,8 +187,9 @@ const fakeExportError = "EXPORT-ERROR-TEXT"
 // fakeOpencode puts an `opencode` script on PATH that replays fixtures. Call n
 // of the script uses attempts[n-1] (the last entry repeats). It returns the
 // file that counts how often the script ran, exports not included. Beside it,
-// "seen" has the arguments, the directory and the environment of the last
-// call, and "exports" a line for each export.
+// "seen" has the arguments, the directory, the empty ones among its config and
+// cache directories and the environment of the last call, and "exports" a line
+// for each export.
 func fakeOpencode(t *testing.T, attempts ...fakeAttempt) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -222,7 +223,9 @@ func fakeOpencode(t *testing.T, attempts ...fakeAttempt) string {
 	script := fmt.Sprintf(`#!/bin/sh
 dir=%q
 last=%d
-{ echo "ARGS $*"; echo "PWD $(pwd) $PWD"; echo "FILES $(ls -A)"; env; } > "$dir/seen"
+{ echo "ARGS $*"; echo "PWD $(pwd) $PWD"; echo "FILES $(ls -A)"
+  for d in "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"; do [ -d "$d" ] && [ -z "$(ls -A "$d")" ] && echo "EMPTY $d"; done
+  env; } > "$dir/seen"
 if [ "$1" = session ]; then
   n=$(cat "$dir/count" 2>/dev/null || echo 1)
   [ "$n" -gt "$last" ] && n=$last

@@ -57,8 +57,7 @@ func TestParseStatsRefusesBad(t *testing.T) {
 
 func TestReadStatsCommand(t *testing.T) {
 	count := fakeOpencode(t, fakeAttempt{fixture: "stats.json"})
-	t.Setenv("OPENCODE_API_KEY", "secret-key")
-	t.Setenv("GITLAB_TOKEN", "secret-token")
+	setCallerEnv(t)
 	data := t.TempDir()
 
 	got, err := ReadStats(context.Background(), data)
