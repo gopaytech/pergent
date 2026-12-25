@@ -340,7 +340,7 @@ func (r *reviewer) impactAnswer(ctx context.Context, res *SkillResult, links []L
 	if err != nil {
 		return failure("could not write the answer of the check across %s for repair: %v", names, err)
 	}
-	repaired, err := r.runWith(ctx, s, "check repair", impactPrompt, []string{bad}, fmt.Sprintf(repairMessage, parseErr), runMode{noInstructions: true})
+	repaired, err := r.runWith(ctx, s, "check repair", impactPrompt, []string{bad}, fmt.Sprintf(repairMessage, parseErr), runMode{noInstructions: true, task: repairTask})
 	res.Usage = res.Usage.Add(repaired.Usage)
 	if errors.Is(err, errNotStarted) {
 		return failure("%s before the repair run could start; the answer of the check across %s was not in the required format.", r.stopReason(ctx), names)

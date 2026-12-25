@@ -14,8 +14,9 @@ const (
 // AfterSummarySection is the end of the agent prompt of a run with compaction.
 // opencode's summary replaces a run's message and attached files, but not the
 // agent prompt, so the section holds the task, the attached files and what to
-// do with them. A file's name can come from the reviewed repository: it is
-// quoted, so it cannot add a line to the prompt.
+// do with them. task is written as it is, into the system prompt: the caller
+// must quote every name from the reviewed repository in it, and put no model
+// text in it. files are pergent's own temp files; they are quoted too.
 func AfterSummarySection(task string, files []string, rule string) string {
 	var b strings.Builder
 	b.WriteString("## After a summary\n\n" +
