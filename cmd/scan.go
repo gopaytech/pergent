@@ -107,7 +107,9 @@ type scanInputs struct {
 	maxTurns, subTurns int
 	// contextLimit and outputLimit are in tokens, 0 for the model's own.
 	contextLimit, outputLimit int
-	timeout                   time.Duration
+	// compaction lets opencode summarize a full context and continue.
+	compaction bool
+	timeout    time.Duration
 	// budget is PERGENT_TOKEN_BUDGET, 0 for none.
 	budget    int64
 	keepProxy bool
@@ -128,6 +130,7 @@ func scanMain(args []string) {
 func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 	var in scanInputs
 	var resultPath, resultURL, cats string
+	var compaction bool
 	flags := flag.NewFlagSet("pergent scan", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&in.repoPath, "repo-path", "", "With --source-url, an empty folder pergent fills; without it, the top of a clone (required)")
@@ -140,6 +143,7 @@ func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 	flags.IntVar(&in.subTurns, "max-subagent-turns", 0, "Each sub-agent's step limit, 5 to 300 (default: the manifest's)")
 	flags.IntVar(&in.contextLimit, "context-limit", 0, "Model context window in tokens, only for models opencode has no limits for ($PERGENT_CONTEXT_LIMIT)")
 	flags.IntVar(&in.outputLimit, "output-limit", 0, "Max output tokens of one model reply, thinking included, only for models opencode has no limits for; 64000 is enough for a scan ($PERGENT_OUTPUT_LIMIT)")
+	flags.BoolVar(&compaction, "compaction", false, "Summarize the conversation and continue when the model's context is full (off by default; $PERGENT_COMPACTION)")
 	flags.DurationVar(&in.timeout, "timeout", defaultScanTimeout, "Max wall-clock time of the scan, download included, 10m to 6h")
 	flags.StringVar(&resultPath, "result", "", "Write the envelope JSON to this file, or - for stdout")
 	flags.StringVar(&resultURL, "result-url", "", "POST the envelope JSON here, with PERGENT_RESULT_TOKEN as the bearer token")
@@ -199,6 +203,11 @@ func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 		return usage("%v", err)
 	}
 	if in.outputLimit, err = config.ResolveLimit(in.outputLimit, "PERGENT_OUTPUT_LIMIT", "output-limit", getenv); err != nil {
+		return usage("%v", err)
+	}
+	compactionSet := false
+	flags.Visit(func(f *flag.Flag) { compactionSet = compactionSet || f.Name == "compaction" })
+	if in.compaction, err = config.ResolveBool(compaction, compactionSet, "PERGENT_COMPACTION", false, getenv); err != nil {
 		return usage("%v", err)
 	}
 	if _, err := config.ExtraEnvNames(getenv(config.ExtraEnvVar)); err != nil {
@@ -437,7 +446,8 @@ func (s *scanner) scan(ctx context.Context) int {
 	cfgPath, cleanup, err := config.GenerateScanConfig(config.ScanOptions{
 		MaxSteps: in.maxTurns, SubagentSteps: in.subTurns,
 		ContextLimit: in.contextLimit, OutputLimit: in.outputLimit, Prompt: string(entry),
-		Tools: m.Tools, OutputDir: outDir, SkillDir: in.skillDir,
+		Compaction: in.compaction,
+		Tools:      m.Tools, OutputDir: outDir, SkillDir: in.skillDir,
 	})
 	if err != nil {
 		return s.setupFailed(causeConfig, err.Error())

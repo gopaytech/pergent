@@ -23,6 +23,8 @@ type ScanOptions struct {
 	// OutputLimit is the most tokens one reply may use, thinking included,
 	// when > 0; otherwise opencode uses its registry value or its own default.
 	OutputLimit int
+	// Compaction lets opencode summarize a full context and continue.
+	Compaction bool
 	// Prompt is the main agent's system prompt.
 	Prompt string
 	// Tools are the manifest's tools: "bash", "write" and "task". Each one
@@ -137,15 +139,14 @@ func GenerateScanConfig(o ScanOptions) (path string, cleanup func(), err error) 
 		Provider:     providers,
 		Agent:        agents,
 		Permission:   reviewPermission(true, nil),
-		// The same reasons as for a review: compaction can end a run with no
-		// result, language servers can be programs from the checkout, and
-		// snapshots write to its git object store. A scan can edit (its output
-		// folder), and a formatter runs a program after each edit with the
-		// model key in its environment.
-		Compaction: openCodeCompaction{Auto: false},
-		LSP:        false,
-		Snapshot:   false,
-		Formatter:  new(bool), // false: no formatter runs
+		Compaction:   compactionConfig(o.Compaction),
+		// The same reasons as for a review: language servers can be programs
+		// from the checkout, and snapshots write to its git object store. A
+		// scan can edit (its output folder), and a formatter runs a program
+		// after each edit with the model key in its environment.
+		LSP:       false,
+		Snapshot:  false,
+		Formatter: new(bool), // false: no formatter runs
 	}
 	return writeOpenCodeConfig(cfg, o.Prompt)
 }

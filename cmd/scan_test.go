@@ -70,6 +70,7 @@ func scanEnv(t *testing.T, extra map[string]string) {
 		"PERGENT_TOKEN_BUDGET": "", "PERGENT_SCAN_KEEP_PROXY": "", "PERGENT_RESULT_TOKEN": "",
 		"PERGENT_SCAN_SOURCE_URL": "", "PERGENT_SCAN_PRIOR": "", "PERGENT_OPENCODE_ENV": "",
 		"PERGENT_CONTEXT_LIMIT": "", "PERGENT_OUTPUT_LIMIT": "", "PERGENT_SCAN_CATEGORIES": "",
+		"PERGENT_COMPACTION": "",
 	}
 	for k, v := range extra {
 		env[k] = v
@@ -368,6 +369,60 @@ func TestScanLimits(t *testing.T) {
 				t.Errorf("limit %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestParseScanCompaction(t *testing.T) {
+	const badEnv = `PERGENT_COMPACTION="maybe" is not true or false`
+	for _, tt := range []struct {
+		name      string
+		args      []string
+		env       string
+		want      bool
+		wantUsage string
+	}{
+		{name: "nothing set"},
+		{name: "env on", env: "true", want: true},
+		{name: "flag on", args: []string{"--compaction"}, want: true},
+		{name: "flag off beats env on", args: []string{"--compaction=false"}, env: "true"},
+		{name: "bad env", env: "maybe", wantUsage: badEnv},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := agentEnv(map[string]string{"PERGENT_COMPACTION": tt.env})
+			in, usage := parseScan(append([]string{"--repo-path", "/r", "--result", "-"}, tt.args...), env)
+			if usage != tt.wantUsage || in.compaction != tt.want {
+				t.Errorf("compaction = %v, usage %q; want %v, %q", in.compaction, usage, tt.want, tt.wantUsage)
+			}
+		})
+	}
+}
+
+// The setting reaches the config of the scan's run.
+func TestScanCompactionReachesTheConfig(t *testing.T) {
+	scanEnv(t, nil)
+	repo, _ := scanClone(t, nil)
+	var cfg struct {
+		Compaction struct {
+			Auto bool `json:"auto"`
+		} `json:"compaction"`
+	}
+	f := &fakeScan{files: allFixtures, check: func(o runner.Options) {
+		data, err := os.ReadFile(o.ConfigPath)
+		if err != nil {
+			t.Errorf("config: %v", err)
+			return
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Errorf("config: %v", err)
+		}
+	}}
+	st := newScanTest()
+	args := []string{"--repo-path", repo, "--skill", scanSkillDir(t), "--result", resultFile(t), "--compaction"}
+	if code := runScan(context.Background(), args, st.deps(f.run(t), fixedStats(1))); code != 0 {
+		t.Fatalf("exit %d; stderr:\n%s", code, st.stderr.String())
+	}
+	if !cfg.Compaction.Auto {
+		t.Error("compaction.auto = false, want true")
 	}
 }
 

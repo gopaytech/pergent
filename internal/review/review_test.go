@@ -821,6 +821,39 @@ func TestRun_LimitsReachTheConfig(t *testing.T) {
 	}
 }
 
+// The compaction setting of the request reaches the config of the run.
+func TestRun_CompactionReachesTheConfig(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		var auto []bool
+		f := &fake{}
+		f.respond = func(_ int, c call) runner.RunResult {
+			data, err := os.ReadFile(c.opts.ConfigPath)
+			if err != nil {
+				t.Errorf("reading config: %v", err)
+			}
+			var cfg struct {
+				Compaction struct {
+					Auto bool `json:"auto"`
+				} `json:"compaction"`
+			}
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Errorf("config is not JSON: %v", err)
+			}
+			auto = append(auto, cfg.Compaction.Auto)
+			return completed(answer(t))
+		}
+		req := newRequest(t, f, patch("cmd/a.go", "x"), skill.Skill{Name: "s", Body: "Check the manifests."})
+		t.Setenv("OPENCODE_PROVIDER", "anthropic")
+		t.Setenv("OPENCODE_MODEL", "test-model")
+		req.Compaction = on
+
+		Run(context.Background(), req)
+		if !slices.Equal(auto, []bool{on}) {
+			t.Errorf("compaction.auto of the runs = %v, want [%v]", auto, on)
+		}
+	}
+}
+
 func TestRun_UnsplittableDiffFailsEverySkill(t *testing.T) {
 	f := &fake{respond: func(int, call) runner.RunResult { return completed(answer(t)) }}
 	req := newRequest(t, f, "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+new\n",

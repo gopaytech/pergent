@@ -51,6 +51,9 @@ type Request struct {
 	// Concurrency is the most opencode runs in flight at once across the
 	// whole review (1 when not positive).
 	Concurrency, MaxTurns, ContextLimit, OutputLimit int
+	// Compaction lets opencode summarize a full context and continue, in every
+	// run of the review.
+	Compaction bool
 	// Previous holds each skill's findings from the previous review, by
 	// skill name.
 	Previous map[string][]finding.Finding
@@ -1128,6 +1131,7 @@ func (r *reviewer) runWith(ctx context.Context, s skill.Skill, label, prompt str
 		MaxTurns:     r.req.MaxTurns,
 		ContextLimit: r.req.ContextLimit,
 		OutputLimit:  r.req.OutputLimit,
+		Compaction:   r.req.Compaction,
 		Prompt:       prompt,
 		RepoPath:     r.req.RepoPath,
 		Linked:       mode.linked,

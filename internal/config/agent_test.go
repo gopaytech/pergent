@@ -21,7 +21,7 @@ func TestResolveAgent_DefaultsWithoutPlatform(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveAgent() error: %v (agent mode must not detect a platform)", err)
 	}
-	if cfg.MaxTurns != 20 || cfg.Concurrency != 4 || cfg.Timeout != 10*time.Minute || cfg.ContextLimit != 0 {
+	if cfg.MaxTurns != 20 || cfg.Concurrency != 4 || cfg.Timeout != 10*time.Minute || cfg.ContextLimit != 0 || cfg.Compaction {
 		t.Errorf("ResolveAgent() = %+v, want the review defaults", cfg)
 	}
 	if cfg.Platform != "" {

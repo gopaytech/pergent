@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -69,6 +70,11 @@ func newCompactionModel(t *testing.T, fillContext bool) *fakeModel {
 	return m
 }
 
+// compactionOn is a review with compaction on and both limits set.
+var compactionOn = config.OpenCodeOptions{
+	Compaction: true, ContextLimit: compactionContextLimit, OutputLimit: compactionOutputLimit,
+}
+
 // compactionFileLine is a line of the file name.
 func compactionFileLine(name string) string { return "a line of text in " + name + "\n" }
 
@@ -81,29 +87,10 @@ func writeCompactionFiles(t *testing.T, dir string) {
 	}
 }
 
-// forceCompaction turns compaction on in a generated config.
-func forceCompaction(t *testing.T, configPath string) {
-	t.Helper()
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg map[string]any
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	cfg["compaction"] = map[string]any{"auto": true, "background": false}
-	if data, err = json.Marshal(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(configPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // compactionReview is a review run over the 3 files, with a data directory
-// that outlives the run. Limits of 0 leave the model's window unknown.
-func compactionReview(t *testing.T, m *fakeModel, contextLimit, outputLimit int) runner.Options {
+// that outlives the run. o holds what varies between the tests: the limits (0
+// leaves the model's window unknown) and the compaction setting.
+func compactionReview(t *testing.T, m *fakeModel, o config.OpenCodeOptions) runner.Options {
 	t.Helper()
 	useFakeModel(t, m)
 	// NewDataDir copies auth.json from here: never the developer's.
@@ -115,35 +102,28 @@ func compactionReview(t *testing.T, m *fakeModel, contextLimit, outputLimit int)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dataDir) })
-	cfg, cleanup, err := config.GenerateOpenCodeConfigWith(config.OpenCodeOptions{
-		MaxTurns: 20, ContextLimit: contextLimit, OutputLimit: outputLimit,
-		Prompt: "REVIEW-AGENT-PROMPT", RepoPath: repo,
-	})
+	o.MaxTurns, o.Prompt, o.RepoPath = 20, "REVIEW-AGENT-PROMPT", repo
+	cfg, cleanup, err := config.GenerateOpenCodeConfigWith(o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
 	return runner.Options{
 		SkillName: "review", ConfigPath: cfg, Message: "review the change", RepoPath: repo,
-		Timeout: 3 * time.Minute, StepLimit: 20, ContextLimit: contextLimit, DataDir: dataDir,
+		Timeout: 3 * time.Minute, StepLimit: 20, ContextLimit: o.ContextLimit, DataDir: dataDir,
 	}
 }
 
-// compactionScan is newScanE2E's run over the 3 files, with both limits set.
+// compactionScan is newScanE2E's run over the 3 files, with both limits set
+// and compaction on.
 func compactionScan(t *testing.T, m *fakeModel) runner.Options {
 	t.Helper()
 	s := newScanE2E(t, m, "write")
 	writeCompactionFiles(t, s.root)
-	cfg, cleanup, err := config.GenerateScanConfig(config.ScanOptions{
-		MaxSteps: 20, SubagentSteps: 10, Prompt: scanMainMarker,
+	s.config = s.generateConfig(t, config.ScanOptions{
+		Tools: []string{"write"}, Compaction: true,
 		ContextLimit: compactionContextLimit, OutputLimit: compactionOutputLimit,
-		Tools: []string{"write"}, OutputDir: s.out, SkillDir: s.skill,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(cleanup)
-	s.config = cfg
 	return s.options(nil)
 }
 
@@ -175,16 +155,24 @@ func requireContinued(t *testing.T, m *fakeModel, res runner.RunResult, out []by
 	if got := m.Summaries(); got != n {
 		t.Errorf("summaries = %d, want %d", got, n)
 	}
-	var last string
+	var steps []string
 	for _, r := range m.Requests() {
 		if len(r.Tools) > 0 {
-			last = r.Raw
+			steps = append(steps, r.Raw)
 		}
 	}
+	if len(steps) == 0 {
+		t.Fatal("the model got no request with tools")
+	}
+	earlier, last := steps[:len(steps)-1], steps[len(steps)-1]
 	if !strings.Contains(last, summaryMarker(n)) {
 		t.Errorf("the last request does not hold %s", summaryMarker(n))
 	}
-	if strings.Contains(last, strings.TrimSpace(compactionFileLine(compactionFiles[0]))) {
+	line := strings.TrimSpace(compactionFileLine(compactionFiles[0]))
+	if !slices.ContainsFunc(earlier, func(raw string) bool { return strings.Contains(raw, line) }) {
+		t.Error("no earlier request holds the first file, so the check of the last one proves nothing")
+	}
+	if strings.Contains(last, line) {
 		t.Error("the last request still holds a file the summary replaced")
 	}
 	if res.SessionID == "" {
@@ -206,15 +194,13 @@ func TestOpencodeE2E_CompactsAndContinues(t *testing.T) {
 	requireOpencode(t)
 	t.Run("review", func(t *testing.T) {
 		m := newCompactionModel(t, true)
-		o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
-		forceCompaction(t, o.ConfigPath)
+		o := compactionReview(t, m, compactionOn)
 		res, out := runCompaction(t, o)
 		requireContinued(t, m, res, out, 1)
 	})
 	t.Run("scan", func(t *testing.T) {
 		m := newCompactionModel(t, true)
 		o := compactionScan(t, m)
-		forceCompaction(t, o.ConfigPath)
 		res, out := runCompaction(t, o)
 		requireContinued(t, m, res, out, 1)
 	})
@@ -226,8 +212,7 @@ func TestOpencodeE2E_CompactsAndContinues(t *testing.T) {
 			}
 			return readCompactionFile(r.Turn)
 		}
-		o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
-		forceCompaction(t, o.ConfigPath)
+		o := compactionReview(t, m, compactionOn)
 		res, out := runCompaction(t, o)
 		requireContinued(t, m, res, out, 2)
 	})
@@ -259,8 +244,7 @@ func exportSession(t *testing.T, dataDir, session string) []byte {
 func TestOpencodeE2E_ExportShowsCompaction(t *testing.T) {
 	requireOpencode(t)
 	m := newCompactionModel(t, true)
-	o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
-	forceCompaction(t, o.ConfigPath)
+	o := compactionReview(t, m, compactionOn)
 	res, _ := runCompaction(t, o)
 	requireCompleted(t, res)
 
@@ -320,8 +304,7 @@ func TestOpencodeE2E_OverflowRecovers(t *testing.T) {
 		t.Helper()
 		m := newCompactionModel(t, false)
 		m.overflows = overflows
-		o := compactionReview(t, m, 0, 0)
-		forceCompaction(t, o.ConfigPath)
+		o := compactionReview(t, m, config.OpenCodeOptions{Compaction: true})
 		res, out := runCompaction(t, o)
 		return m, res, out
 	}
@@ -344,8 +327,7 @@ func TestOpencodeE2E_CompactionFails(t *testing.T) {
 	t.Run("quota", func(t *testing.T) {
 		m := newCompactionModel(t, true)
 		m.summaryStatus = 429
-		o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
-		forceCompaction(t, o.ConfigPath)
+		o := compactionReview(t, m, compactionOn)
 		res, _ := runCompaction(t, o)
 
 		if !requestsContain(m.Requests(), firstSummaryPrompt) {
@@ -361,13 +343,13 @@ func TestOpencodeE2E_CompactionFails(t *testing.T) {
 	})
 }
 
-// With compaction off, as pergent generates the config, an overflow ends the
-// run and opencode asks for no summary.
+// With compaction off, the default, an overflow ends the run and opencode asks
+// for no summary.
 func TestOpencodeE2E_CompactionOff(t *testing.T) {
 	requireOpencode(t)
 	m := newCompactionModel(t, false)
 	m.overflows = 1
-	o := compactionReview(t, m, 0, 0)
+	o := compactionReview(t, m, config.OpenCodeOptions{})
 	res, _ := runCompaction(t, o)
 	requireOverflow(t, res)
 	if m.Summaries() != 0 {
