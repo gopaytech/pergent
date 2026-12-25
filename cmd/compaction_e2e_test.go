@@ -1,0 +1,376 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gopaytech/pergent/internal/config"
+	"github.com/gopaytech/pergent/internal/runner"
+)
+
+// These tests prove what opencode 2.3.2 does when its compaction is on. What
+// they and one-off runs showed:
+//
+//   - A run whose summary fails ends with one error event and exit code 1. A
+//     refusal by the provider keeps the provider's type, message, status and
+//     body: provider.quota with status 429, or provider.internal with status
+//     500 after opencode's own retries (11 requests, about 80 s). A summary
+//     with none of the template's headings, also after one reminder, is
+//     compaction.failed, "Compaction summary did not match the required
+//     template", with no status.
+//   - In the recovery from an overflow, a failed summary is not reported: the
+//     error event is the overflow that started it, even when the summary failed
+//     on a quota. Only the export shows the summary's own error.
+//   - No event of `opencode run --format json` tells that a compaction ran.
+//   - `opencode stats` does not count a summary's tokens, and neither do the
+//     step_finish events. The export has them on the compaction message.
+//     The export's info.tokens counts the steps, the summaries and the title.
+//   - A first run has one user message, and opencode then keeps nothing beside
+//     the summary: the next request holds the system prompt and the summary,
+//     and no longer the message, its attached files or any tool result. In a
+//     follow-up, the follow-up message is kept.
+
+const (
+	compactionContextLimit = 100000
+	compactionOutputLimit  = 8000
+)
+
+// compactionFiles are the files the scripted turns read, one each.
+var compactionFiles = []string{"one.txt", "two.txt", "three.txt"}
+
+// readCompactionFile is the call of turn n: read file n.
+func readCompactionFile(n int) []fakeCall {
+	if n >= len(compactionFiles) {
+		return nil
+	}
+	return []fakeCall{{Name: "read", Args: map[string]any{"path": compactionFiles[n]}}}
+}
+
+// newCompactionModel is a fake model that reads the 3 files in turns 0 to 2.
+// fillContext makes the last of them report more tokens than opencode allows
+// before it compacts (85% of compactionContextLimit).
+func newCompactionModel(t *testing.T, fillContext bool) *fakeModel {
+	t.Helper()
+	var turns [][]fakeCall
+	for n := range compactionFiles {
+		turns = append(turns, readCompactionFile(n))
+	}
+	m := newFakeModel(t, turns, "")
+	if fillContext {
+		m.promptTokens = map[int]int{2: 95000}
+	}
+	return m
+}
+
+// compactionFileLine is a line of the file name.
+func compactionFileLine(name string) string { return "a line of text in " + name + "\n" }
+
+// writeCompactionFiles writes the files, each about 60 KB.
+func writeCompactionFiles(t *testing.T, dir string) {
+	t.Helper()
+	for _, name := range compactionFiles {
+		line := compactionFileLine(name)
+		writeFile(t, dir, name, strings.Repeat(line, 60000/len(line)))
+	}
+}
+
+// forceCompaction turns compaction on in a generated config.
+func forceCompaction(t *testing.T, configPath string) {
+	t.Helper()
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg["compaction"] = map[string]any{"auto": true, "background": false}
+	if data, err = json.Marshal(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// compactionReview is a review run over the 3 files, with a data directory
+// that outlives the run. Limits of 0 leave the model's window unknown.
+func compactionReview(t *testing.T, m *fakeModel, contextLimit, outputLimit int) runner.Options {
+	t.Helper()
+	useFakeModel(t, m)
+	// NewDataDir copies auth.json from here: never the developer's.
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	repo := t.TempDir()
+	writeCompactionFiles(t, repo)
+	dataDir, err := runner.NewDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dataDir) })
+	cfg, cleanup, err := config.GenerateOpenCodeConfigWith(config.OpenCodeOptions{
+		MaxTurns: 20, ContextLimit: contextLimit, OutputLimit: outputLimit,
+		Prompt: "REVIEW-AGENT-PROMPT", RepoPath: repo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	return runner.Options{
+		SkillName: "review", ConfigPath: cfg, Message: "review the change", RepoPath: repo,
+		Timeout: 3 * time.Minute, StepLimit: 20, ContextLimit: contextLimit, DataDir: dataDir,
+	}
+}
+
+// compactionScan is newScanE2E's run over the 3 files, with both limits set.
+func compactionScan(t *testing.T, m *fakeModel) runner.Options {
+	t.Helper()
+	s := newScanE2E(t, m, "write")
+	writeCompactionFiles(t, s.root)
+	cfg, cleanup, err := config.GenerateScanConfig(config.ScanOptions{
+		MaxSteps: 20, SubagentSteps: 10, Prompt: scanMainMarker,
+		ContextLimit: compactionContextLimit, OutputLimit: compactionOutputLimit,
+		Tools: []string{"write"}, OutputDir: s.out, SkillDir: s.skill,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s.config = cfg
+	return s.options(nil)
+}
+
+// runCompaction runs opencode and returns the result with opencode's stdout.
+func runCompaction(t *testing.T, o runner.Options) (runner.RunResult, []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("PERGENT_DEBUG_OUTPUT", filepath.Join(dir, "out.ndjson"))
+	res := runner.Run(context.Background(), o)
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("opencode's saved output: %d files, %v, want 1 (one attempt)", len(files), err)
+	}
+	out, err := os.ReadFile(filepath.Join(dir, files[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, out
+}
+
+// requireContinued checks that the run gave the fake's answer after n
+// summaries, in one session.
+func requireContinued(t *testing.T, m *fakeModel, res runner.RunResult, out []byte, n int) {
+	t.Helper()
+	requireCompleted(t, res)
+	if !strings.Contains(res.Output, `"findings":[]`) {
+		t.Errorf("Output = %q, want the fake's findings block", res.Output)
+	}
+	if got := m.Summaries(); got != n {
+		t.Errorf("summaries = %d, want %d", got, n)
+	}
+	var last string
+	for _, r := range m.Requests() {
+		if len(r.Tools) > 0 {
+			last = r.Raw
+		}
+	}
+	if !strings.Contains(last, summaryMarker(n)) {
+		t.Errorf("the last request does not hold %s", summaryMarker(n))
+	}
+	if strings.Contains(last, strings.TrimSpace(compactionFileLine(compactionFiles[0]))) {
+		t.Error("the last request still holds a file the summary replaced")
+	}
+	if res.SessionID == "" {
+		t.Fatal("the run named no session")
+	}
+	for line := range bytes.Lines(out) {
+		var event struct {
+			SessionID string `json:"sessionID"`
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Errorf("a line of opencode's output is not JSON: %v", err)
+		} else if event.SessionID != res.SessionID {
+			t.Errorf("a line names session %q, want %q on every line", event.SessionID, res.SessionID)
+		}
+	}
+}
+
+func TestOpencodeE2E_CompactsAndContinues(t *testing.T) {
+	requireOpencode(t)
+	t.Run("review", func(t *testing.T) {
+		m := newCompactionModel(t, true)
+		o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
+		forceCompaction(t, o.ConfigPath)
+		res, out := runCompaction(t, o)
+		requireContinued(t, m, res, out, 1)
+	})
+	t.Run("scan", func(t *testing.T) {
+		m := newCompactionModel(t, true)
+		o := compactionScan(t, m)
+		forceCompaction(t, o.ConfigPath)
+		res, out := runCompaction(t, o)
+		requireContinued(t, m, res, out, 1)
+	})
+	t.Run("twice", func(t *testing.T) {
+		m := newCompactionModel(t, true)
+		m.afterSummary = func(n int, r fakeRequest) []fakeCall {
+			if n > 1 {
+				return nil
+			}
+			return readCompactionFile(r.Turn)
+		}
+		o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
+		forceCompaction(t, o.ConfigPath)
+		res, out := runCompaction(t, o)
+		requireContinued(t, m, res, out, 2)
+	})
+}
+
+// exportSession runs `opencode session export` on a run's data directory, from
+// an empty directory and with the closed environment runner.ReadStats uses.
+func exportSession(t *testing.T, dataDir, session string) []byte {
+	t.Helper()
+	work := t.TempDir()
+	cmd := exec.Command("opencode", "session", "export", "--standalone", session)
+	cmd.Dir = work
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "TMPDIR=" + os.Getenv("TMPDIR"),
+		"PWD=" + work, "XDG_DATA_HOME=" + dataDir, "XDG_STATE_HOME=" + t.TempDir(),
+		"OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_PROJECT_CONFIG=true",
+		"OPENCODE_CONFIG_PROJECT_DISABLE=true", "OPENCODE_DISABLE_CLAUDE_CODE=true",
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("opencode session export: %v\n%s", err, stderr.String())
+	}
+	return out
+}
+
+// The export is the only place that shows a compaction and its tokens.
+func TestOpencodeE2E_ExportShowsCompaction(t *testing.T) {
+	requireOpencode(t)
+	m := newCompactionModel(t, true)
+	o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
+	forceCompaction(t, o.ConfigPath)
+	res, _ := runCompaction(t, o)
+	requireCompleted(t, res)
+
+	var export struct {
+		Messages []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+			Tokens struct {
+				Input  int `json:"input"`
+				Output int `json:"output"`
+			} `json:"tokens"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(exportSession(t, o.DataDir, res.SessionID), &export); err != nil {
+		t.Fatalf("the export is not JSON: %v", err)
+	}
+	compactions := 0
+	for _, msg := range export.Messages {
+		if msg.Type != "compaction" {
+			continue
+		}
+		compactions++
+		if msg.Status != "completed" || msg.Tokens.Input != fakeSummaryInput || msg.Tokens.Output != fakeSummaryOutput {
+			t.Errorf("compaction = %+v, want completed with %d in and %d out", msg, fakeSummaryInput, fakeSummaryOutput)
+		}
+	}
+	if compactions != 1 {
+		t.Errorf("the export has %d compaction messages, want 1", compactions)
+	}
+
+	// 4 steps: 100, 100 and 95000 for the reads, 100 for the answer. The
+	// summary is in neither count.
+	stats, err := runner.ReadStats(context.Background(), o.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := runner.Usage{Input: 95300, Output: 80}
+	if stats.Steps != 4 || stats.Tokens != want || res.Usage != want {
+		t.Errorf("stats = %d steps, %+v and the run's usage %+v; want 4 steps and %+v for both", stats.Steps, stats.Tokens, res.Usage, want)
+	}
+}
+
+// requireOverflow checks that the run failed on the provider's overflow.
+func requireOverflow(t *testing.T, res runner.RunResult) {
+	t.Helper()
+	if res.Status != runner.StatusFailed || res.Cause == nil || res.Cause.Kind != runner.CauseContextOverflow {
+		t.Errorf("run = %v, %+v; want failed with context_overflow", res.Status, res.Cause)
+	}
+}
+
+// With no limits set, opencode does not know the window of the fake model and
+// cannot compact early. A refusal by the provider makes it compact and try the
+// step again, once.
+func TestOpencodeE2E_OverflowRecovers(t *testing.T) {
+	requireOpencode(t)
+	run := func(t *testing.T, overflows int) (*fakeModel, runner.RunResult, []byte) {
+		t.Helper()
+		m := newCompactionModel(t, false)
+		m.overflows = overflows
+		o := compactionReview(t, m, 0, 0)
+		forceCompaction(t, o.ConfigPath)
+		res, out := runCompaction(t, o)
+		return m, res, out
+	}
+	t.Run("once", func(t *testing.T) {
+		m, res, out := run(t, 1)
+		requireContinued(t, m, res, out, 1)
+	})
+	t.Run("twice in a row", func(t *testing.T) {
+		m, res, _ := run(t, 2)
+		requireOverflow(t, res)
+		if n := m.Summaries(); n != 1 {
+			t.Errorf("summaries = %d, want 1: the second refusal must come after a summary", n)
+		}
+	})
+}
+
+// A failed summary fails the run, with the provider's error as its cause.
+func TestOpencodeE2E_CompactionFails(t *testing.T) {
+	requireOpencode(t)
+	t.Run("quota", func(t *testing.T) {
+		m := newCompactionModel(t, true)
+		m.summaryStatus = 429
+		o := compactionReview(t, m, compactionContextLimit, compactionOutputLimit)
+		forceCompaction(t, o.ConfigPath)
+		res, _ := runCompaction(t, o)
+
+		if !requestsContain(m.Requests(), firstSummaryPrompt) {
+			t.Fatal("opencode asked for no summary, so the test proves nothing")
+		}
+		c := res.Cause
+		if res.Status != runner.StatusFailed || c == nil || c.Kind != runner.CauseOpencodeError {
+			t.Fatalf("run = %v, %+v; want failed with opencode_error", res.Status, c)
+		}
+		if c.ProviderClass != runner.ClassQuota || c.ErrorName != "provider.quota" || c.StatusCode != 429 {
+			t.Errorf("cause = %+v, want provider.quota, status 429, class quota", c)
+		}
+	})
+}
+
+// With compaction off, as pergent generates the config, an overflow ends the
+// run and opencode asks for no summary.
+func TestOpencodeE2E_CompactionOff(t *testing.T) {
+	requireOpencode(t)
+	m := newCompactionModel(t, false)
+	m.overflows = 1
+	o := compactionReview(t, m, 0, 0)
+	res, _ := runCompaction(t, o)
+	requireOverflow(t, res)
+	if m.Summaries() != 0 {
+		t.Errorf("summaries = %d, want 0", m.Summaries())
+	}
+}
