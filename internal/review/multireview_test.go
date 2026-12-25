@@ -268,6 +268,7 @@ func TestRunMultiReviewOneJudgeRun(t *testing.T) {
 	if c.opts.LogPrefix != "[s judge]" {
 		t.Errorf("log prefix = %q", c.opts.LogPrefix)
 	}
+	requireStop(t, "judge", c.opts)
 	if c.opts.Env != nil {
 		t.Errorf("Env = %v, want nil", c.opts.Env)
 	}

@@ -7,9 +7,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gopaytech/pergent/internal/config"
 )
 
 // exportJSON is a session export with these messages.
@@ -185,7 +188,9 @@ func TestRunCompaction(t *testing.T) {
 	shortBackoff(t)
 	completed := ParseOutput(readFixture(t, "completed.ndjson")).Usage
 	summary := Usage{Input: 7000, Output: 300}
-	// run is Run with compaction on, and the number of exports it read.
+	// run is Run with compaction on, and the number of exports it read. The
+	// runs have no DataDir, like a review's, and a fake export fails when the
+	// data directory is gone.
 	run := func(t *testing.T, ctx context.Context, change func(*Options), attempts ...fakeAttempt) (RunResult, int) {
 		t.Helper()
 		count := fakeOpencode(t, attempts...)
@@ -198,6 +203,12 @@ func TestRunCompaction(t *testing.T) {
 		got := Run(ctx, opts)
 		if d := time.Since(start); d > 10*time.Second {
 			t.Errorf("Run() took %s, want no long wait", d)
+		}
+		seen, _ := os.ReadFile(filepath.Join(filepath.Dir(count), "seen"))
+		for _, dir := range envValues(strings.Split(string(seen), "\n"), "XDG_DATA_HOME") {
+			if _, err := os.Stat(dir); !os.IsNotExist(err) || !strings.HasPrefix(filepath.Base(dir), config.DataDirPrefix) {
+				t.Errorf("data directory %s after the run: %v, want the runner's own, removed", dir, err)
+			}
 		}
 		return got, exportCount(t, count)
 	}
@@ -284,20 +295,55 @@ func TestRunCompaction(t *testing.T) {
 	})
 	t.Run("timed out", func(t *testing.T) {
 		ctx := passedDeadline{context.Background(), make(chan struct{})}
-		passed := false
+		var once sync.Once
 		got, _ := run(t, ctx, func(o *Options) {
-			o.OnUsage = func(Usage) {
-				if !passed {
-					passed = true
-					ctx.pass()
-				}
-			}
+			o.OnUsage = func(Usage) { once.Do(ctx.pass) }
+			o.Stop = context.Background()
 		}, fakeAttempt{fixture: "timeout.ndjson", sleep: "30", export: exportJSON(compactionDone)})
 		check(t, got, Compaction{Count: 1, Usage: summary})
 		if got.Cause == nil || got.Cause.Kind != CauseTimeout {
 			t.Errorf("Run() = %+v, want a timeout", got)
 		}
 	})
+	// The review's context has the budget as its deadline, so after it only Stop
+	// shows a signal.
+	for _, tt := range []struct {
+		name    string
+		reading bool // the signal comes while the export runs
+		exports int
+	}{
+		{"a signal after the deadline", false, 0},
+		{"a signal after the deadline, while it reads", true, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			signal, cancel := context.WithCancelCause(context.Background())
+			ctx := passedDeadline{signal, make(chan struct{})}
+			a := fakeAttempt{fixture: "timeout.ndjson", sleep: "30", export: exportJSON(compactionDone)}
+			if tt.reading {
+				a.exportFIFO = newFIFO(t, func() { cancel(stopCause{}) })
+			}
+			read := captureStderr(t)
+			var once sync.Once
+			got, exports := run(t, ctx, func(o *Options) {
+				o.Stop = signal
+				o.OnUsage = func(Usage) {
+					once.Do(func() {
+						ctx.pass()
+						if !tt.reading {
+							cancel(stopCause{})
+						}
+					})
+				}
+			}, a)
+			check(t, got, Compaction{Unread: true})
+			if got.Cause == nil || got.Cause.Kind != CauseTimeout || exports != tt.exports {
+				t.Errorf("Run() = %+v with %d exports, want a timeout and %d", got, exports, tt.exports)
+			}
+			if warned := strings.Contains(read(), "could not check"); warned != tt.reading {
+				t.Errorf("warned = %v, want %v: only a read that started can fail", warned, tt.reading)
+			}
+		})
+	}
 	t.Run("stopped on a quota error", func(t *testing.T) {
 		got, _ := run(t, context.Background(), nil,
 			fakeAttempt{fixture: "quota_openai.ndjson", sleep: "30", export: exportJSON(compactionDone)})

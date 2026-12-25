@@ -280,6 +280,9 @@ type reviewer struct {
 	slots    chan struct{}
 	start    time.Time
 	deadline time.Time
+	// outer is the caller's context, without the budget's deadline: after the
+	// budget ran out it still shows a signal.
+	outer context.Context
 	// diffs are the files written for runs to read, in diff order, and
 	// diffIndex the index that lists them; both are empty when none could be
 	// written. diffDir is their directory. Set before any run starts, then
@@ -370,7 +373,8 @@ func newReviewer(ctx context.Context, req Request) (context.Context, context.Can
 		fmt.Fprintf(&list, "- %s\n", f.Path)
 	}
 	start := time.Now()
-	ctx, cancel := context.WithDeadlineCause(ctx, start.Add(req.Budget), errBudget)
+	outer := ctx
+	ctx, cancel := context.WithDeadlineCause(outer, start.Add(req.Budget), errBudget)
 	deadline, _ := ctx.Deadline()
 	var classifier diff.Classifier
 	if req.Classifier != nil {
@@ -395,6 +399,7 @@ func newReviewer(ctx context.Context, req Request) (context.Context, context.Can
 		classifier:  classifier,
 		slots:       make(chan struct{}, req.Concurrency),
 		start:       start,
+		outer:       outer,
 		deadline:    deadline,
 		atHead:      make(map[string]bool, len(files)),
 		live:        make(map[string]bool, len(files)),
@@ -1212,6 +1217,7 @@ func (r *reviewer) runWith(ctx context.Context, s skill.Skill, label, prompt str
 		ExcludeEnv:   excludeEnv,
 		LogPrefix:    logPrefix,
 		Compaction:   compaction,
+		Stop:         r.outer,
 	})
 	recordRun(ctx, label, len(opts.Prompt), files, run)
 	return run, nil

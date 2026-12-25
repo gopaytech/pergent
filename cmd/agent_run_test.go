@@ -335,7 +335,7 @@ func TestRunAgent_SIGTERM(t *testing.T) {
 		"b.md": "---\nname: second\n---\nTwo.\n",
 	})
 	var once sync.Once
-	run := func(ctx context.Context, _ runner.Options) runner.RunResult {
+	run := func(ctx context.Context, o runner.Options) runner.RunResult {
 		once.Do(func() {
 			if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
 				t.Errorf("sending SIGTERM: %v", err)
@@ -345,6 +345,10 @@ func TestRunAgent_SIGTERM(t *testing.T) {
 		case <-ctx.Done():
 		case <-time.After(10 * time.Second):
 			t.Error("the run's context was not cancelled after SIGTERM")
+		}
+		// It has no deadline, so it shows a signal after the budget too.
+		if _, limited := o.Stop.Deadline(); limited || o.Stop.Err() != context.Canceled {
+			t.Errorf("Options.Stop = %v (deadline %v), want it cancelled by the signal", o.Stop.Err(), limited)
 		}
 		return runner.RunResult{Status: runner.StatusFailed, Cause: &runner.Cause{Kind: runner.CauseTimeout}}
 	}

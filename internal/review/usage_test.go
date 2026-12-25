@@ -149,6 +149,9 @@ func TestImpact_RecordsRuns(t *testing.T) {
 	if got := runLabels(impact.Runs); !slices.Equal(got, []string{"check", "verify"}) {
 		t.Errorf("impact labels = %q, want [check verify]", got)
 	}
+	for _, c := range f.calls {
+		requireStop(t, c.opts.LogPrefix, c.opts)
+	}
 	for _, r := range rs {
 		if r.Skill == ImpactSkill {
 			continue

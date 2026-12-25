@@ -89,8 +89,14 @@ type Options struct {
 	// Compaction reads the session after each attempt to count its
 	// compactions (RunResult.Compaction). Set it when the config turns
 	// compaction on. A session that Session continues is counted from its
-	// start, with what earlier runs did in it.
+	// start, with what earlier runs did in it, and again for each retry: set
+	// Once too, or the sum counts it more than once.
 	Compaction bool
+	// Stop, when set, is a second context that stops the reading of the session
+	// when it is cancelled. A context whose deadline has passed no longer shows
+	// that its parent was cancelled, so a caller that puts a deadline on Run's
+	// context gives the parent here.
+	Stop context.Context
 	// Session, when set, is the opencode session the run continues: the
 	// message is a new prompt in it, in the same DataDir. opencode gets
 	// --continue, which takes the newest main session of the data dir. When
@@ -465,7 +471,7 @@ func runAttempt(ctx, caller context.Context, opts Options) attempt {
 	}
 	// Before the data directory is removed.
 	if opts.Compaction {
-		a.compaction = readAttempt(caller, dataDir, a.transcript.SessionID, opts.logPrefix())
+		a.compaction = readAttempt(caller, opts, dataDir, a.transcript.SessionID)
 	}
 	return a
 }

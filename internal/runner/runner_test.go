@@ -175,7 +175,8 @@ type fakeAttempt struct {
 	code    int
 	sleep   string // seconds to hang after printing, to trigger the timeout
 	// export is what `opencode session export` prints after this attempt. ""
-	// makes it fail with fakeExportError on stderr.
+	// or a data directory that does not exist makes it fail with
+	// fakeExportError on stderr.
 	export string
 	// exportFIFO, when set, is a named pipe the export opens before it hangs.
 	exportFIFO string
@@ -227,7 +228,7 @@ if [ "$1" = session ]; then
   [ "$n" -gt "$last" ] && n=$last
   echo "$*" >> "$dir/exports"
   [ -f "$dir/$n.fifo" ] && echo opened > "$(cat "$dir/$n.fifo")" && exec sleep 30
-  [ -f "$dir/$n.export" ] && exec cat "$dir/$n.export"
+  [ -d "$XDG_DATA_HOME" ] && [ -f "$dir/$n.export" ] && exec cat "$dir/$n.export"
   echo %s >&2
   exit 1
 fi

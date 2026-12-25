@@ -30,8 +30,8 @@ func (c Compaction) Add(o Compaction) Compaction {
 	return Compaction{Count: c.Count + o.Count, Unread: c.Unread || o.Unread, Usage: c.Usage.Add(o.Usage), Failure: o.Failure}
 }
 
-// maxExportOutput caps the session export pergent reads, and exportTimeout
-// the time it takes. Tests lower them.
+// maxExportOutput caps the session export pergent reads, and exportTimeout is
+// when it stops opencode. Tests lower them.
 var (
 	maxExportOutput = 64 << 20
 	exportTimeout   = 15 * time.Second
@@ -54,9 +54,10 @@ func (e EventError) contextFull() bool {
 }
 
 // ReadCompactions runs `opencode session export` on dataDir (a run's
-// XDG_DATA_HOME) and returns what the session says about compactions, in at
-// most 15 seconds. The export holds the whole conversation, so nothing of it
-// goes into an error.
+// XDG_DATA_HOME) and returns what the session says about compactions. It stops
+// opencode after 15 seconds, and then waits at most waitDelay for its output to
+// close. The export holds the whole conversation, so nothing of it goes into an
+// error.
 func ReadCompactions(ctx context.Context, dataDir, sessionID string) (Compaction, error) {
 	if !sessionIDPattern.MatchString(sessionID) {
 		return Compaction{}, errors.New("not an opencode session id")
@@ -164,32 +165,40 @@ func (c *Compaction) addMessage(raw json.RawMessage) error {
 	return nil
 }
 
+// cancelled reports whether ctx was cancelled. A deadline that passed is not a
+// cancel.
+func cancelled(ctx context.Context) bool {
+	err := ctx.Err()
+	return err != nil && !errors.Is(err, context.DeadlineExceeded)
+}
+
 // readAttempt returns the compactions of an attempt that has ended. caller is
 // the context Run got: a run that reached its deadline is still read, but a
-// cancel by the caller (a signal) skips the read, or stops one that has
-// started, because the result must go out soon. An attempt that named no
+// cancel of caller or opts.Stop (a signal) skips the read, or stops one that
+// has started, because the result must go out soon. An attempt that named no
 // session ran nothing.
-func readAttempt(caller context.Context, dataDir, sessionID, logPrefix string) Compaction {
+func readAttempt(caller context.Context, opts Options, dataDir, sessionID string) Compaction {
 	if sessionID == "" {
 		return Compaction{}
 	}
-	cancelled := func() bool {
-		err := caller.Err()
-		return err != nil && !errors.Is(err, context.DeadlineExceeded)
-	}
-	if cancelled() {
-		return Compaction{Unread: true}
-	}
 	ctx, stop := context.WithCancel(context.WithoutCancel(caller))
 	defer stop()
-	defer context.AfterFunc(caller, func() {
-		if cancelled() {
-			stop()
+	for _, c := range []context.Context{caller, opts.Stop} {
+		if c == nil {
+			continue
 		}
-	})()
+		if cancelled(c) {
+			return Compaction{Unread: true}
+		}
+		defer context.AfterFunc(c, func() {
+			if cancelled(c) {
+				stop()
+			}
+		})()
+	}
 	c, err := ReadCompactions(ctx, dataDir, sessionID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, logPrefix+"  Warning: %s\n", "could not check if the context was compacted")
+		fmt.Fprintf(os.Stderr, opts.logPrefix()+"  Warning: %s\n", "could not check if the context was compacted")
 		return Compaction{Unread: true}
 	}
 	return c
