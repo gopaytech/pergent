@@ -99,6 +99,19 @@ type Cause struct {
 	Compactions  int
 }
 
+// setError makes e the error of the cause, with the kind and class it has.
+func (c *Cause) setError(e EventError) {
+	c.Kind, c.ProviderClass, c.ProviderStatus = CauseOpencodeError, ClassNone, 0
+	c.ErrorName, c.ErrorMessage, c.StatusCode = e.errorLabel(), e.errorText(), e.StatusCode
+	if e.contextFull() {
+		c.Kind = CauseContextOverflow
+		return
+	}
+	// A stop on a fallback-class error (runAttempt) does not end the caller's
+	// context, so it lands here, never as cancelled.
+	c.ProviderClass, c.ProviderStatus = Classify(e), e.StatusCode
+}
+
 // Message describes the cause in one or two sentences, suitable for the
 // review comment and the CI log. It does not include StderrLines.
 func (c Cause) Message() string {
@@ -308,17 +321,6 @@ type attempt struct {
 	compaction Compaction
 }
 
-// rootError is the error that best explains why the attempt failed, or nil.
-// When a summary fails while opencode recovers from an overflow, opencode
-// reports the overflow only, so the summary's own error comes from the session.
-func (a attempt) rootError() *EventError {
-	e := a.transcript.RootError()
-	if f := a.compaction.Failure; e != nil && e.contextFull() && f != nil && f.Name != unreadableError {
-		return f
-	}
-	return e
-}
-
 // classify turns one attempt into a result. elapsed is the time since the
 // review began (opts.ReviewStart), or since the run began outside a review.
 func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
@@ -350,26 +352,15 @@ func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
 
 	// opencode reports provider and session failures as error events and then
 	// exits 1. They take precedence: the process exit adds nothing.
-	if e := a.rootError(); e != nil {
+	if e := t.RootError(); e != nil {
 		c := base
-		c.ErrorName = e.errorLabel()
-		c.ErrorMessage = e.errorText()
-		c.StatusCode = e.StatusCode
-		c.Kind = CauseOpencodeError
-		if e.contextFull() {
-			c.Kind = CauseContextOverflow
-		} else {
-			// A stop on a fallback-class error (runAttempt) does not end the
-			// caller's context, so it lands here, never as cancelled.
-			c.ProviderClass = Classify(*e)
-			c.ProviderStatus = e.StatusCode
-		}
+		c.setError(*e)
 		for _, other := range t.Errors {
-			if other != *e && other != *t.RootError() {
+			if other != *e {
 				c.OtherErrors = append(c.OtherErrors, other.describe())
 			}
 		}
-		return StatusFailed, &c
+		return StatusFailed, a.compaction.RootCause(&c)
 	}
 
 	// On the last allowed step opencode tells the model to stop and summarise

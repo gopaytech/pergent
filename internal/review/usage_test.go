@@ -172,3 +172,108 @@ func TestRunOrder(t *testing.T) {
 		t.Errorf("order = %q, want %q", got, want)
 	}
 }
+
+const (
+	compactedOnce  = "The context was full 1 time, so the model continued from a summary."
+	compactedTwice = "The context was full 2 times, so the model continued from a summary."
+	compactUnread  = "pergent could not check if the context was compacted."
+)
+
+func TestCompactionNotes(t *testing.T) {
+	t.Parallel()
+	run := func(count int, unread bool) RunUsage {
+		return RunUsage{Compaction: &runner.Compaction{Count: count, Unread: unread}}
+	}
+	for _, tt := range []struct {
+		name string
+		runs []RunUsage
+		want []string
+	}{
+		{"no runs", nil, nil},
+		{"compaction off", []RunUsage{{}}, nil},
+		{"none", []RunUsage{run(0, false)}, nil},
+		{"1", []RunUsage{run(1, false), {}}, []string{compactedOnce}},
+		{"2 over 2 runs", []RunUsage{run(1, false), run(1, false)}, []string{compactedTwice}},
+		{"unread", []RunUsage{run(0, true), run(0, false)}, []string{compactUnread}},
+		{"1 and unread", []RunUsage{run(0, true), run(1, false)}, []string{compactedOnce, compactUnread}},
+	} {
+		if got := compactionNotes(tt.runs); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: compactionNotes() = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+// compacted is a completed run whose context was summarized once.
+func compacted(output string) runner.RunResult {
+	res := metered(output, 1)
+	res.Compaction = &runner.Compaction{Count: 1, Usage: runner.Usage{Input: 7000}}
+	return res
+}
+
+// requireCompactedOnce checks the skill's note and its run named label. The
+// usage is the runs' own: the summary's tokens are already in it.
+func requireCompactedOnce(t *testing.T, res SkillResult, label string) {
+	t.Helper()
+	if n := strings.Count(strings.Join(res.Notes, "\n"), compactedOnce); n != 1 {
+		t.Errorf("notes = %q, want %q once", res.Notes, compactedOnce)
+	}
+	i := slices.IndexFunc(res.Runs, func(r RunUsage) bool { return r.Label == label })
+	if i < 0 || res.Runs[i].Compaction == nil || res.Runs[i].Compaction.Count != 1 {
+		t.Fatalf("runs = %+v, want %q with 1 compaction", res.Runs, label)
+	}
+	if got := sumUsage(res.Runs); got != res.Usage {
+		t.Errorf("usage = %+v, want the runs' %+v", res.Usage, got)
+	}
+}
+
+func TestRunSkillCompactionNote(t *testing.T) {
+	t.Run("batch", func(t *testing.T) {
+		f := &fake{respond: func(int, call) runner.RunResult { return compacted(answer(t)) }}
+		res := Run(context.Background(), newRequest(t, f, patch("cmd/a.go", "x")))[0]
+		if res.Verdict != NoBlockingIssues {
+			t.Errorf("verdict = %s, want %s", res.Verdict, NoBlockingIssues)
+		}
+		requireCompactedOnce(t, res, "1/1")
+	})
+	t.Run("failed batch", func(t *testing.T) {
+		f := &fake{respond: func(int, call) runner.RunResult {
+			res := compacted("")
+			res.Status, res.Cause = runner.StatusFailed, &runner.Cause{Kind: runner.CauseTimeout}
+			return res
+		}}
+		res := Run(context.Background(), newRequest(t, f, patch("cmd/a.go", "x")))[0]
+		if res.Verdict != Failed {
+			t.Errorf("verdict = %s, want %s", res.Verdict, Failed)
+		}
+		requireCompactedOnce(t, res, "1/1")
+	})
+	t.Run("impact", func(t *testing.T) {
+		f := &fake{}
+		f.respond = func(_ int, c call) runner.RunResult {
+			if !isCheck(c) {
+				return completed(answer(t))
+			}
+			res := checked(c, answer(t))
+			res.Compaction = &runner.Compaction{Count: 1}
+			return res
+		}
+		link := LinkedRepo{Name: "billing", Path: billingClone(t)}
+		rs := Run(context.Background(), impactRequest(t, f, patch("render/r.go", "x"), []LinkedRepo{link}))
+		impact := resultFor(t, rs, ImpactSkill)
+		if impact.Verdict != NoBlockingIssues {
+			t.Errorf("verdict = %s, failures %+v; want %s", impact.Verdict, impact.Failures, NoBlockingIssues)
+		}
+		requireCompactedOnce(t, impact, "check")
+		if notes := resultFor(t, rs, "s").Notes; slices.Contains(notes, compactedOnce) {
+			t.Errorf("the skill has the impact run's note: %q", notes)
+		}
+	})
+	t.Run("judge", func(t *testing.T) {
+		f := &judgeFake{t: t, respond: func(judgeCall) runner.RunResult { return compacted("no answer") }}
+		requireCompactedOnce(t, runMulti(t, multiRequest(t, f, reviewerResult(find11), reviewerResult(find21))), "judge")
+	})
+	t.Run("verify on the judge model", func(t *testing.T) {
+		f := &judgeFake{t: t, respond: func(judgeCall) runner.RunResult { return compacted("no answer") }}
+		requireCompactedOnce(t, runMulti(t, multiRequest(t, f, reviewerResult(find11))), "verify")
+	})
+}

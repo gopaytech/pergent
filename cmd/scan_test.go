@@ -1588,3 +1588,231 @@ func TestScanFollowUpUsageAndEnd(t *testing.T) {
 		})
 	}
 }
+
+// fakeCompactions is a scan's session reader. It answers with c and err, or,
+// with wait, only when its context ends.
+type fakeCompactions struct {
+	c        runner.Compaction
+	err      error
+	wait     bool
+	started  func()
+	sessions []string
+	dataDirs []string
+	limited  bool // a call got a context with a deadline
+}
+
+func (f *fakeCompactions) read(ctx context.Context, dataDir, sessionID string) (runner.Compaction, error) {
+	f.sessions, f.dataDirs = append(f.sessions, sessionID), append(f.dataDirs, dataDir)
+	_, limited := ctx.Deadline()
+	f.limited = f.limited || limited
+	if f.started != nil {
+		f.started()
+	}
+	if f.wait {
+		select {
+		case <-ctx.Done():
+			return runner.Compaction{}, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return runner.Compaction{}, errors.New("the read was not stopped")
+		}
+	}
+	return f.c, f.err
+}
+
+func TestScanCompaction(t *testing.T) {
+	scanEnv(t, nil)
+	repo, _ := scanClone(t, nil)
+	skill := scanSkillDir(t)
+	noFindings := []string{"coverage-ledger.json", "run-metadata.json"}
+	summary := runner.Compaction{Count: 1, Usage: runner.Usage{Input: 7000, Output: 300}}
+	type statsFunc = func(context.Context, string) (runner.Stats, error)
+	noStats := func(context.Context, string) (runner.Stats, error) { return runner.Stats{}, errors.New("no stats") }
+	// scanWith runs a scan with --compaction. It returns the envelope and its
+	// compaction as it was sent, "" when there is no key.
+	scanWith := func(t *testing.T, st *scanTest, f *fakeScan, stats statsFunc, r *fakeCompactions, args ...string) (scan.Envelope, string) {
+		t.Helper()
+		out := resultFile(t)
+		d := st.deps(f.run(t), stats)
+		d.Compactions = r.read
+		args = append([]string{"--repo-path", repo, "--skill", skill, "--result", out, "--compaction"}, args...)
+		runScan(context.Background(), args, d)
+		env := readEnvelope(t, out)
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw struct {
+			Compaction json.RawMessage `json:"compaction"`
+		}
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data)+st.stderr.String(), "SECRET") {
+			t.Errorf("a failed summary's error is in the envelope or the log:\n%s\n%s", data, st.stderr.String())
+		}
+		return env, string(raw.Compaction)
+	}
+	const once, none, unread = `{"count":1,"unread":false}`, `{"count":0,"unread":false}`, `{"count":0,"unread":true}`
+
+	t.Run("a complete scan stays complete", func(t *testing.T) {
+		f, r := &fakeScan{files: allFixtures, sessionID: "ses_scan"}, &fakeCompactions{c: summary}
+		env, got := scanWith(t, newScanTest(), f, fixedStats(70), r)
+		if env.Status != "complete" || env.Reason != "" || got != once {
+			t.Errorf("status %q reason %q compaction %s, want complete and %s", env.Status, env.Reason, got, once)
+		}
+		if !slices.Equal(r.sessions, []string{"ses_scan"}) || !slices.Equal(r.dataDirs, []string{f.seen.DataDir}) || r.limited {
+			t.Errorf("reads %+v, want one of ses_scan in %s with no deadline", r, f.seen.DataDir)
+		}
+		if f.seen.Compaction {
+			t.Error("Options.Compaction is set: the runner would read the session too")
+		}
+		row := env.Usage.Models
+		if env.Usage.Tokens.Input != 7070 || env.Usage.Tokens.Output != 300 || env.Usage.Steps != 9 || len(row) != 1 ||
+			row[0].Provider != "anthropic" || row[0].Model != "some-model" || row[0].Tokens != env.Usage.Tokens {
+			t.Errorf("usage %+v, want the summary once in the total and in the model's row", env.Usage)
+		}
+	})
+	t.Run("off", func(t *testing.T) {
+		f, r := &fakeScan{files: allFixtures, sessionID: "ses_scan"}, &fakeCompactions{c: summary}
+		env, got := scanWith(t, newScanTest(), f, fixedStats(70), r, "--compaction=false")
+		if got != "" || len(r.sessions) != 0 || env.Usage.Tokens.Input != 70 {
+			t.Errorf("compaction %s, reads %q, usage %+v; want no key, no read and the stats", got, r.sessions, env.Usage)
+		}
+	})
+	t.Run("one read after the follow-up", func(t *testing.T) {
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", follow: func(_ context.Context, out string, _ runner.Options) runner.RunResult {
+			copyFile(t, filepath.Join(scanFixtures, "findings.json"), filepath.Join(out, "findings.json"))
+			return runner.RunResult{Status: runner.StatusCompleted, Output: "done", SessionID: "ses_other"}
+		}}
+		r := &fakeCompactions{c: summary}
+		r.started = func() {
+			if n := f.calls.Load(); n != 2 {
+				t.Errorf("read after %d runs, want 2", n)
+			}
+		}
+		env, got := scanWith(t, newScanTest(), f, fixedStats(70), r)
+		if !slices.Equal(r.sessions, []string{"ses_scan"}) || got != once || env.Usage.Tokens.Input != 7070 {
+			t.Errorf("reads %q, compaction %s, usage %+v; want one read of ses_scan", r.sessions, got, env.Usage)
+		}
+		if env.Status != "partial" {
+			t.Errorf("status %q, want partial as without a compaction", env.Status)
+		}
+	})
+	t.Run("stream usage", func(t *testing.T) {
+		f := &fakeScan{files: allFixtures, sessionID: "ses_scan", usage: &runner.Usage{Input: 5}}
+		env, _ := scanWith(t, newScanTest(), f, noStats, &fakeCompactions{c: summary})
+		if env.Usage.Source != "stream" || env.Usage.Tokens.Input != 7005 || len(env.Usage.Models) != 0 {
+			t.Errorf("usage %+v, want the stream and the summary, no rows", env.Usage)
+		}
+	})
+	t.Run("polled usage", func(t *testing.T) {
+		st, polled := newScanTest(), make(chan struct{})
+		var calls atomic.Int32
+		stats := func(ctx context.Context, dir string) (runner.Stats, error) {
+			if calls.Add(1) > 1 {
+				return noStats(ctx, dir)
+			}
+			defer close(polled)
+			return fixedStats(33)(ctx, dir)
+		}
+		f := &fakeScan{files: allFixtures, sessionID: "ses_scan", check: func(runner.Options) {
+			st.tick <- time.Now()
+			<-polled
+		}}
+		env, _ := scanWith(t, st, f, stats, &fakeCompactions{c: summary})
+		if env.Usage.Source != "stats_poll" || env.Usage.Tokens.Input != 7033 || env.Usage.Models[0].Tokens.Input != 7033 {
+			t.Errorf("usage %+v, want the poll and the summary", env.Usage)
+		}
+	})
+	t.Run("a failed read", func(t *testing.T) {
+		st, f := newScanTest(), &fakeScan{files: allFixtures, sessionID: "ses_scan"}
+		env, got := scanWith(t, st, f, fixedStats(70), &fakeCompactions{err: errors.New("opencode session failed")})
+		if env.Status != "complete" || got != unread || env.Usage.Tokens.Input != 70 {
+			t.Errorf("status %q compaction %s usage %+v, want complete, %s and the stats", env.Status, got, env.Usage, unread)
+		}
+		if !strings.Contains(st.stderr.String(), "warning: could not check if the context was compacted: opencode session failed\n") {
+			t.Errorf("no warning in the log:\n%s", st.stderr.String())
+		}
+	})
+	t.Run("a timed out scan is read", func(t *testing.T) {
+		f := &fakeScan{files: allFixtures, result: &runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan",
+			Cause: &runner.Cause{Kind: runner.CauseTimeout}}}
+		env, got := scanWith(t, newScanTest(), f, fixedStats(70), &fakeCompactions{c: summary})
+		if env.Status != "partial" || env.Reason != "time limit reached" || got != once {
+			t.Errorf("status %q reason %q compaction %s, want the time limit and %s", env.Status, env.Reason, got, once)
+		}
+	})
+	t.Run("a signal during the run", func(t *testing.T) {
+		st, r := newScanTest(), &fakeCompactions{c: summary}
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", follow: func(ctx context.Context, _ string, _ runner.Options) runner.RunResult {
+			st.signals <- syscall.SIGTERM
+			<-ctx.Done()
+			return runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan", Cause: &runner.Cause{Kind: runner.CauseCancelled, StopReason: signalReason}}
+		}}
+		env, got := scanWith(t, st, f, fixedStats(70), r)
+		if env.Reason != "cancelled" || got != unread || len(r.sessions) != 0 {
+			t.Errorf("reason %q compaction %s reads %q, want cancelled, %s and no read", env.Reason, got, r.sessions, unread)
+		}
+	})
+	t.Run("a signal during the read", func(t *testing.T) {
+		st := newScanTest()
+		r := &fakeCompactions{wait: true, started: func() { st.signals <- syscall.SIGTERM }}
+		start := time.Now()
+		env, got := scanWith(t, st, &fakeScan{files: allFixtures, sessionID: "ses_scan"}, fixedStats(70), r)
+		if got != unread || env.Usage.Tokens.Input != 70 || time.Since(start) > 5*time.Second {
+			t.Errorf("compaction %s usage %+v after %s, want %s soon", got, env.Usage, time.Since(start), unread)
+		}
+	})
+
+	notRead := func(t *testing.T, f *fakeScan, args ...string) {
+		t.Helper()
+		r := &fakeCompactions{c: summary}
+		if _, got := scanWith(t, newScanTest(), f, fixedStats(70), r, args...); got != none || len(r.sessions) != 0 {
+			t.Errorf("compaction %s, reads %q; want %s and no read", got, r.sessions, none)
+		}
+	}
+	t.Run("a run that named no session", func(t *testing.T) { notRead(t, &fakeScan{files: allFixtures}) })
+	t.Run("a scan that did not start", func(t *testing.T) { notRead(t, &fakeScan{}, "--skill", t.TempDir()) })
+	t.Run("a usage error", func(t *testing.T) { notRead(t, &fakeScan{}, "--max-turns", "1") })
+
+	// opencode hides a summary's own error behind the overflow it was to
+	// recover from. The envelope is the one a visible error gives.
+	overflow := &runner.Cause{Kind: runner.CauseContextOverflow, ErrorName: "provider.invalid-request", ErrorMessage: "prompt is too long"}
+	quota := &runner.EventError{Name: "provider.quota", Message: "SECRETMESSAGE", StatusCode: 429, ResponseBody: "SECRETBODY"}
+	for _, c := range []struct {
+		name            string
+		hidden, visible *runner.Cause
+		failure         *runner.EventError
+	}{
+		{"a hidden quota error", overflow, &runner.Cause{Kind: runner.CauseOpencodeError, ErrorName: "provider.quota", ProviderClass: runner.ClassQuota}, quota},
+		{"a hidden output limit", overflow, &runner.Cause{Kind: runner.CauseOpencodeError, ErrorName: "output-limit"}, &runner.EventError{Name: "output-limit"}},
+		{"an overflow alone", overflow, overflow, nil},
+		{"a completed run", nil, nil, quota},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			end := func(cause *runner.Cause, failure *runner.EventError) scan.Envelope {
+				res := &runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan", Cause: cause}
+				if cause == nil {
+					res.Status, res.Output = runner.StatusCompleted, "done"
+				}
+				env, _ := scanWith(t, newScanTest(), &fakeScan{files: allFixtures, result: res}, fixedStats(70),
+					&fakeCompactions{c: runner.Compaction{Failure: failure}})
+				return env
+			}
+			got, want := end(c.hidden, c.failure), end(c.visible, nil)
+			if got.Status != want.Status || got.Reason != want.Reason {
+				t.Errorf("status %q reason %q, want %q, %q", got.Status, got.Reason, want.Status, want.Reason)
+			}
+		})
+	}
+	t.Run("a hidden quota error in the follow-up", func(t *testing.T) {
+		f := &fakeScan{files: noFindings, sessionID: "ses_scan", follow: func(_ context.Context, out string, _ runner.Options) runner.RunResult {
+			copyFile(t, filepath.Join(scanFixtures, "findings.json"), filepath.Join(out, "findings.json"))
+			return runner.RunResult{Status: runner.StatusFailed, SessionID: "ses_scan", Cause: overflow}
+		}}
+		env, _ := scanWith(t, newScanTest(), f, fixedStats(70), &fakeCompactions{c: runner.Compaction{Failure: quota}})
+		if want := "the model run failed: opencode_error; the report was written only after a follow-up message"; env.Status != "partial" || env.Reason != want {
+			t.Errorf("status %q reason %q, want partial, %q", env.Status, env.Reason, want)
+		}
+	})
+}

@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/gopaytech/pergent/internal/config"
+	"github.com/gopaytech/pergent/internal/result"
 	"github.com/gopaytech/pergent/internal/review"
 	"github.com/gopaytech/pergent/internal/runner"
+	"github.com/gopaytech/pergent/internal/scan"
 )
 
 // These tests prove what opencode 2.3.2 does when its compaction is on. What
@@ -404,7 +406,14 @@ func TestOpencodeE2E_AgentCompacts(t *testing.T) {
 	res, stderr := runAgentE2E(t, repo, base, head, "--compaction", "--output-limit", "8000")
 
 	if len(res.Skills) != 1 || res.Skills[0].Verdict != string(review.NoBlockingIssues) {
-		t.Errorf("skills = %+v, want one with no_blocking_issues\nstderr:\n%s", res.Skills, stderr)
+		t.Fatalf("skills = %+v, want one with no_blocking_issues\nstderr:\n%s", res.Skills, stderr)
+	}
+	s := res.Skills[0]
+	if len(s.Runs) != 1 || s.Runs[0].Compaction == nil || *s.Runs[0].Compaction != (result.Compaction{Count: 1}) {
+		t.Errorf("runs = %+v, want one with 1 compaction", s.Runs)
+	}
+	if want := "The context was full 1 time, so the model continued from a summary."; !slices.Contains(s.Notes, want) {
+		t.Errorf("notes = %q, want %q", s.Notes, want)
 	}
 	if n := m.Summaries(); n != 1 {
 		t.Fatalf("summaries = %d, want 1", n)
@@ -426,4 +435,52 @@ func TestOpencodeE2E_AgentCompacts(t *testing.T) {
 	if got := after[1].ToolResults["call_s1_0_0"]; !strings.Contains(got, added) {
 		t.Errorf("the read of %s gave %q, want the diff", diffPath, got)
 	}
+}
+
+// pergent scan reads its session once, after the last run, and adds the
+// summary's tokens to what opencode stats counts.
+func TestOpencodeE2E_ScanCompacts(t *testing.T) {
+	requireOpencode(t)
+	run := func(t *testing.T, m *fakeModel, args ...string) scan.Envelope {
+		t.Helper()
+		useFakeModel(t, m)
+		// NewDataDir copies auth.json from here: never the developer's.
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		repo, _ := scanClone(t, func(dir string) { writeCompactionFiles(t, dir) })
+		out := resultFile(t)
+		st := newScanTest()
+		args = append([]string{"--repo-path", repo, "--skill", scanSkillDir(t), "--result", out, "--compaction"}, args...)
+		if code := runScan(context.Background(), args, st.deps(nil, nil)); code != 0 {
+			t.Fatalf("exit %d; stderr:\n%s", code, st.stderr.String())
+		}
+		return readEnvelope(t, out)
+	}
+	t.Run("with a follow-up", func(t *testing.T) {
+		m := newCompactionModel(t, true)
+		env := run(t, m, "--context-limit", strconv.Itoa(compactionContextLimit), "--output-limit", strconv.Itoa(compactionOutputLimit))
+		if !requestsContain(m.Requests(), "You stopped before you wrote the report") {
+			t.Fatal("the scan sent no follow-up, so the test proves nothing")
+		}
+		if n := m.Summaries(); n != 1 || env.Compaction == nil || *env.Compaction != (result.Compaction{Count: 1}) {
+			t.Errorf("summaries = %d, compaction = %+v; want 1 of both", n, env.Compaction)
+		}
+		// 4 steps as in ExportShowsCompaction and 1 of the follow-up.
+		want := result.Tokens{Input: 95400 + fakeSummaryInput, Output: 100 + fakeSummaryOutput}
+		row := scan.ModelUsage{Provider: "fake", Model: "fake-model", Steps: 5, Tokens: want}
+		if env.Usage.Source != "stats" || env.Usage.Sessions != 1 || env.Usage.Tokens != want || !slices.Equal(env.Usage.Models, []scan.ModelUsage{row}) {
+			t.Errorf("usage = %+v, want the stats and the summary, %+v, in 1 row", env.Usage, want)
+		}
+	})
+	t.Run("a hidden quota error", func(t *testing.T) {
+		m := newCompactionModel(t, false)
+		m.overflows = 1
+		m.summaryStatus = 429
+		env := run(t, m)
+		if want := "the model run failed: " + string(runner.CauseOpencodeError); env.Status != "failed" || env.Reason != want {
+			t.Errorf("status %q reason %q, want failed, %q", env.Status, env.Reason, want)
+		}
+		if env.Compaction == nil || *env.Compaction != (result.Compaction{}) {
+			t.Errorf("compaction = %+v, want none completed", env.Compaction)
+		}
+	})
 }

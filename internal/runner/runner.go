@@ -321,15 +321,15 @@ func Run(ctx context.Context, opts Options) RunResult {
 			return RunResult{SkillName: opts.SkillName, Status: status, Output: a.transcript.Answer, Usage: usage, Compaction: compaction, Opened: a.transcript.Opened, Steps: steps, ToolTotals: totals, SessionID: a.transcript.SessionID}
 		}
 
-		e := a.rootError()
+		e := EventError{Name: cause.ErrorName, Message: cause.ErrorMessage, StatusCode: cause.StatusCode}
 		limit := maxRetries
-		if e != nil && e.ProviderError() {
+		if e.ProviderError() {
 			limit = maxProviderRetries
 		}
 		// A quota, billing or auth error is not started again: opencode
 		// already waited out its own retries, and pergent.sh moves the review
 		// to another model for these.
-		retry := !opts.Once && cause.Kind == CauseOpencodeError && e != nil && e.Transient() && !Classify(*e).Fallback() && n <= limit
+		retry := !opts.Once && cause.Kind == CauseOpencodeError && e.Transient() && !cause.ProviderClass.Fallback() && n <= limit
 		if retry {
 			if deadline, _ := ctx.Deadline(); time.Until(deadline) <= backoff {
 				fmt.Fprintf(os.Stderr, prefix+"  Transient error, but not enough time left to retry: %s\n", redact.String(cause.Message()))

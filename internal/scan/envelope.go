@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"sort"
 	"unicode/utf8"
 
@@ -81,6 +82,8 @@ type Envelope struct {
 	Categories []string `json:"categories"`
 	// ContinueIgnored is "" or the reason the continue key was not used.
 	ContinueIgnored string `json:"continue_ignored"`
+	// Compaction is nil when compaction was off.
+	Compaction *result.Compaction `json:"compaction,omitempty"`
 }
 
 // Stop says why the run ended.
@@ -117,6 +120,10 @@ type EndInput struct {
 	// FollowUp is true when the model got the follow-up message because the
 	// report was missing. A report read then is never complete.
 	FollowUp bool
+	// Compaction is what the main session says about compactions, nil when
+	// compaction was off. It never changes the status. Its tokens must be in
+	// Usage already (AddCompaction).
+	Compaction *runner.Compaction
 }
 
 // UsageFrom makes the usage of a scan. s is the final or last polled stats
@@ -134,6 +141,36 @@ func UsageFrom(s *runner.Stats, source string, stream runner.Usage) Usage {
 		u.Models = append(u.Models, ModelUsage{Provider: m.Provider, Model: m.Model, Steps: m.Steps, Tokens: tokensOf(m.Tokens)})
 	}
 	return u
+}
+
+// AddCompaction returns u with t, the tokens of the summaries, which neither
+// the stats nor the stream count. They go to the total and to the row of
+// provider and model, the scan's own: the first one, as opencode can list a
+// model twice. With other rows only, it gets a row with no steps. With no rows
+// at all, only the total changes.
+func (u Usage) AddCompaction(provider, model string, t runner.Usage) Usage {
+	if t == (runner.Usage{}) {
+		return u
+	}
+	u.Tokens = addTokens(u.Tokens, t)
+	if len(u.Models) == 0 {
+		return u
+	}
+	u.Models = slices.Clone(u.Models)
+	i := slices.IndexFunc(u.Models, func(m ModelUsage) bool { return m.Provider == provider && m.Model == model })
+	if i < 0 {
+		i = len(u.Models)
+		u.Models = append(u.Models, ModelUsage{Provider: provider, Model: model})
+	}
+	u.Models[i].Tokens = addTokens(u.Models[i].Tokens, t)
+	return u
+}
+
+func addTokens(a result.Tokens, t runner.Usage) result.Tokens {
+	return result.Tokens{
+		Input: a.Input + t.Input, Output: a.Output + t.Output, Reasoning: a.Reasoning + t.Reasoning,
+		CacheRead: a.CacheRead + t.CacheRead, CacheWrite: a.CacheWrite + t.CacheWrite,
+	}
 }
 
 func tokensOf(u runner.Usage) result.Tokens {
@@ -188,6 +225,7 @@ func build(in EndInput, lim limits) ([]byte, Envelope) {
 
 		Categories:      make([]string, len(in.Categories)),
 		ContinueIgnored: redact.String(in.ContinueIgnored),
+		Compaction:      result.CompactionOf(in.Compaction),
 	}
 	for i, c := range in.Categories {
 		env.Categories[i] = redact.String(c)

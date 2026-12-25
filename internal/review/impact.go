@@ -96,7 +96,7 @@ func (r *reviewer) impact(ctx context.Context) (res SkillResult) {
 	start := time.Now()
 	res.Skill = ImpactSkill
 	ctx, runs := withRunLog(ctx)
-	defer func() { res.Duration = time.Since(start); res.Runs = runs.sorted() }()
+	defer func() { res.Duration = time.Since(start); res.takeRuns(runs) }()
 
 	var usable []LinkedRepo
 	for _, l := range r.req.Linked {

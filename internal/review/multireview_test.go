@@ -1271,3 +1271,15 @@ func TestRunMultiReviewImpactOneUsableVerdictFromFindings(t *testing.T) {
 		t.Errorf("verdict = %s, want %s", res.Verdict, HasBlockingIssues)
 	}
 }
+
+// A reviewer's note is about its own runs, which the merged skill does not
+// list, so it stays beside the judge's.
+func TestMultiReviewKeepsCompactionNote(t *testing.T) {
+	first, second := reviewerResult(find11), reviewerResult(find21)
+	second.Notes = []string{compactedTwice}
+	f := &judgeFake{t: t, respond: func(judgeCall) runner.RunResult { return compacted("no answer") }}
+	res := runMulti(t, multiRequest(t, f, first, second))
+	if want := []string{compactedTwice, compactedOnce}; !slices.Equal(res.Notes, want) {
+		t.Errorf("notes = %q, want %q", res.Notes, want)
+	}
+}

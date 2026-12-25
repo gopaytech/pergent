@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -20,7 +21,7 @@ type Compaction struct {
 	Unread bool  // the session could not be read, so Count may be too low
 	Usage  Usage // tokens of the summary requests, failed ones included
 	// Failure is the error of the session's last compaction when that one
-	// failed, nil otherwise. It only names a cause: see EventError.
+	// failed, nil otherwise. It only names a cause (RootCause): see EventError.
 	Failure *EventError
 }
 
@@ -28,6 +29,21 @@ type Compaction struct {
 // Failure.
 func (c Compaction) Add(o Compaction) Compaction {
 	return Compaction{Count: c.Count + o.Count, Unread: c.Unread || o.Unread, Usage: c.Usage.Add(o.Usage), Failure: o.Failure}
+}
+
+// RootCause returns the cause of a run whose session gave c. When a summary
+// fails while opencode recovers from an overflow, opencode reports the overflow
+// only, so the summary's own error takes its place. Any other cause, and nil
+// for a completed run, is returned as it is. Run has done this already when
+// Options.Compaction is set.
+func (c Compaction) RootCause(cause *Cause) *Cause {
+	if cause == nil || cause.Kind != CauseContextOverflow || c.Failure == nil || c.Failure.Name == unreadableError {
+		return cause
+	}
+	root := *cause
+	root.setError(*c.Failure)
+	root.OtherErrors = slices.DeleteFunc(slices.Clone(cause.OtherErrors), func(o string) bool { return o == c.Failure.describe() })
+	return &root
 }
 
 // maxExportOutput caps the session export pergent reads, and exportTimeout is

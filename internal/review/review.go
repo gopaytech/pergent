@@ -447,7 +447,7 @@ type batchOutcome struct {
 func (r *reviewer) reviewSkill(ctx context.Context, s skill.Skill) (res SkillResult) {
 	start := time.Now()
 	ctx, runs := withRunLog(ctx)
-	defer func() { res.Duration = time.Since(start); res.Runs = runs.sorted() }()
+	defer func() { res.Duration = time.Since(start); res.takeRuns(runs) }()
 	res.Skill = s.Name
 	in, skipped := Select(s, r.files, r.classifier)
 	res.Skipped = skipped

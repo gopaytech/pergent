@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,9 @@ type RunUsage struct {
 	Usage       runner.Usage
 	Steps       []runner.StepUsage
 	ToolTotals  runner.ToolTotals
+	// Compaction is what the run's session says about compactions, nil when
+	// compaction was off. Usage already has its tokens.
+	Compaction *runner.Compaction
 }
 
 // runLog collects the runs of one skill.
@@ -74,6 +78,36 @@ func (l *runLog) sorted() []RunUsage {
 	out := slices.Clone(l.runs)
 	slices.SortStableFunc(out, func(a, b RunUsage) int { return runOrder(a.Label, b.Label) })
 	return out
+}
+
+// takeRuns sets the skill's runs from l and adds the notes about their
+// compactions.
+func (res *SkillResult) takeRuns(l *runLog) {
+	res.Runs = l.sorted()
+	for _, n := range compactionNotes(res.Runs) {
+		if !slices.Contains(res.Notes, n) {
+			res.Notes = append(res.Notes, n)
+		}
+	}
+}
+
+// compactionNotes says how often the runs' context was summarized, and whether
+// a session could not be read. It returns nil when there is nothing to say.
+func compactionNotes(runs []RunUsage) []string {
+	var sum runner.Compaction
+	for _, r := range runs {
+		if r.Compaction != nil {
+			sum = sum.Add(*r.Compaction)
+		}
+	}
+	var notes []string
+	if sum.Count > 0 {
+		notes = append(notes, fmt.Sprintf("The context was full %d %s, so the model continued from a summary.", sum.Count, plural(sum.Count, "time", "times")))
+	}
+	if sum.Unread {
+		notes = append(notes, "pergent could not check if the context was compacted.")
+	}
+	return notes
 }
 
 // runOrder puts labels that start with N/M first, by N as a number and then by
@@ -124,6 +158,7 @@ func recordRun(ctx context.Context, label string, promptBytes int, files []strin
 		Usage:       res.Usage,
 		Steps:       res.Steps,
 		ToolTotals:  res.ToolTotals,
+		Compaction:  res.Compaction,
 	}
 	for _, p := range files {
 		a := Attachment{Name: filepath.Base(p)}

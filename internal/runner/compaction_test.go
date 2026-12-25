@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -483,5 +484,36 @@ func requireClosedCommand(t *testing.T, countFile, args, dataDir string) {
 	}
 	if lines[2] != "FILES " {
 		t.Errorf("files line = %q, want an empty directory", lines[2])
+	}
+}
+
+// RootCause is what a caller that reads the session itself (a scan) uses.
+func TestCompactionRootCause(t *testing.T) {
+	t.Parallel()
+	quota := &EventError{Name: "provider.quota", Message: "You exceeded your current quota.", StatusCode: 429, ResponseBody: "SECRETBODY"}
+	overflow := Cause{Kind: CauseContextOverflow, Steps: 3, ErrorName: "provider.invalid-request", ErrorMessage: "prompt is too long",
+		StatusCode: 400, OtherErrors: []string{"unknown: x", "provider.quota: You exceeded your current quota."}}
+	replaced := Cause{Kind: CauseOpencodeError, Steps: 3, ErrorName: "provider.quota", ErrorMessage: "You exceeded your current quota.",
+		StatusCode: 429, ProviderClass: ClassQuota, ProviderStatus: 429, OtherErrors: []string{"unknown: x"}}
+	timeout := Cause{Kind: CauseTimeout}
+	for _, tt := range []struct {
+		name    string
+		cause   *Cause
+		failure *EventError
+		want    *Cause
+	}{
+		{"a hidden quota error", &overflow, quota, &replaced},
+		{"no failure", &overflow, nil, &overflow},
+		{"an unreadable failure", &overflow, &EventError{Name: unreadableError}, &overflow},
+		{"another cause", &timeout, quota, &timeout},
+		{"a completed run", nil, quota, nil},
+	} {
+		before := overflow
+		if got := (Compaction{Failure: tt.failure}).RootCause(tt.cause); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: RootCause() = %+v, want %+v", tt.name, got, tt.want)
+		}
+		if !reflect.DeepEqual(overflow, before) || len(overflow.OtherErrors) != 2 {
+			t.Fatalf("%s: RootCause changed the cause it got: %+v", tt.name, overflow)
+		}
 	}
 }
