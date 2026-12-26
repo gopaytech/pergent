@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/gopaytech/pergent/internal/result"
 	"github.com/gopaytech/pergent/internal/runner"
 	"github.com/gopaytech/pergent/internal/sarif"
 )
@@ -391,5 +394,65 @@ func TestBuildFollowUpNeverComplete(t *testing.T) {
 	_, env := Build(EndInput{Commit: "abc", Stop: StopNone, Out: Converted{Problem: "findings.json is missing"}, FollowUp: true})
 	if env.Status != "failed" || env.Reason != "findings.json is missing" {
 		t.Errorf("status %q reason %q, want failed, findings.json is missing", env.Status, env.Reason)
+	}
+}
+
+func TestUsageAddCompaction(t *testing.T) {
+	t.Parallel()
+	summary := runner.Usage{Input: 7, Output: 3, Reasoning: 2, CacheRead: 5, CacheWrite: 1}
+	added := result.Tokens{Input: 7, Output: 3, Reasoning: 2, CacheRead: 5, CacheWrite: 1}
+	main := ModelUsage{Provider: "p", Model: "m", Steps: 9, Tokens: result.Tokens{Input: 10}}
+	mainAdded := main
+	mainAdded.Tokens = result.Tokens{Input: 17, Output: 3, Reasoning: 2, CacheRead: 5, CacheWrite: 1}
+	// The same model name at another provider, and another model at the same one.
+	others := []ModelUsage{{Provider: "q", Model: "m", Steps: 1}, {Provider: "p", Model: "n", Steps: 2}}
+	for _, tt := range []struct {
+		name       string
+		rows, want []ModelUsage
+		add        runner.Usage
+	}{
+		{"a matching row", append(slices.Clone(others), main), append(slices.Clone(others), mainAdded), summary},
+		{"no matching row", others, append(slices.Clone(others), ModelUsage{Provider: "p", Model: "m", Tokens: added}), summary},
+		{"no rows", []ModelUsage{}, []ModelUsage{}, summary},
+		{"nothing to add", others, others, runner.Usage{}},
+	} {
+		in := Usage{Source: "stats", Sessions: 2, Subagents: 1, Steps: 12, Tokens: result.Tokens{Input: 100}, Models: slices.Clone(tt.rows)}
+		want := in
+		want.Models = tt.want
+		if tt.add != (runner.Usage{}) {
+			want.Tokens = result.Tokens{Input: 107, Output: 3, Reasoning: 2, CacheRead: 5, CacheWrite: 1}
+		}
+		if got := in.AddCompaction("p", "m", tt.add); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: AddCompaction() = %+v, want %+v", tt.name, got, want)
+		}
+		if !slices.Equal(in.Models, tt.rows) {
+			t.Errorf("%s: AddCompaction changed the rows it got: %+v", tt.name, in.Models)
+		}
+	}
+}
+
+func TestBuildCompaction(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		in   *runner.Compaction
+		want string // "" for no key
+	}{
+		{"off", nil, ""},
+		{"none", &runner.Compaction{}, `{"count":0,"unread":false}`},
+		{"2", &runner.Compaction{Count: 2}, `{"count":2,"unread":false}`},
+		{"unread", &runner.Compaction{Unread: true}, `{"count":0,"unread":true}`},
+	} {
+		body, env := Build(EndInput{Manifest: envManifest(), Out: validOut(), Compaction: tt.in})
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatal(err)
+		}
+		if raw, ok := m["compaction"]; string(raw) != tt.want || ok != (tt.want != "") {
+			t.Errorf("%s: compaction = %s, want %q", tt.name, raw, tt.want)
+		}
+		if env.Status != "complete" {
+			t.Errorf("%s: status = %s, want complete", tt.name, env.Status)
+		}
 	}
 }

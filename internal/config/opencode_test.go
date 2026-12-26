@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -424,16 +425,20 @@ func TestGenerateOpenCodeConfig_LimitsAndCompaction(t *testing.T) {
 		name                      string
 		contextLimit, outputLimit int
 		wantLimit                 bool
+		compaction                bool
+		wantCompaction            map[string]any
 	}{
-		{"model registry limits by default", 0, 0, false},
-		{"context only", 64000, 0, true},
-		{"output only", 0, 64000, true},
-		{"both", 1000000, 64000, true},
+		{"model registry limits by default", 0, 0, false, false, map[string]any{"auto": false}},
+		{"context only", 64000, 0, true, false, map[string]any{"auto": false}},
+		{"output only", 0, 64000, true, false, map[string]any{"auto": false}},
+		{"both", 1000000, 64000, true, false, map[string]any{"auto": false}},
+		{"compaction on", 0, 0, false, true, map[string]any{"auto": true, "background": false}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			configPath, cleanup, err := GenerateOpenCodeConfigWith(OpenCodeOptions{
 				MaxTurns: 20, ContextLimit: tt.contextLimit, OutputLimit: tt.outputLimit, RepoPath: t.TempDir(),
+				Compaction: tt.compaction,
 			})
 			if err != nil {
 				t.Fatalf("GenerateOpenCodeConfig() error: %v", err)
@@ -449,13 +454,9 @@ func TestGenerateOpenCodeConfig_LimitsAndCompaction(t *testing.T) {
 				t.Fatalf("parsing config JSON: %v", err)
 			}
 
-			// opencode 1.19 reads compaction.auto; false turns auto-compaction off
-			compaction, ok := raw["compaction"].(map[string]any)
-			if !ok {
-				t.Fatalf("compaction = %v, want an object", raw["compaction"])
-			}
-			if auto, ok := compaction["auto"].(bool); !ok || auto {
-				t.Errorf("compaction.auto = %v, want false", compaction["auto"])
+			// The whole object: off has no background key.
+			if !reflect.DeepEqual(raw["compaction"], tt.wantCompaction) {
+				t.Errorf("compaction = %v, want %v", raw["compaction"], tt.wantCompaction)
 			}
 
 			// The model must be declared even without a limit, or opencode can't

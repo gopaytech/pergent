@@ -34,11 +34,8 @@ type openCodePart struct {
 	Reason string          `json:"reason"`
 	State  *openCodeState  `json:"state,omitempty"`
 	Tokens *openCodeTokens `json:"tokens,omitempty"`
-	// Synthetic marks text opencode wrote itself rather than the model, e.g.
-	// the "Continue if you have next steps..." message it injects as a user
-	// message after compacting the context.
-	Synthetic bool           `json:"synthetic,omitempty"`
-	Metadata  map[string]any `json:"metadata,omitempty"`
+	// Synthetic marks text opencode wrote itself rather than the model.
+	Synthetic bool `json:"synthetic,omitempty"`
 }
 
 type openCodeState struct {
@@ -146,12 +143,6 @@ type Transcript struct {
 	LastFinishReason string
 	// InStep is true when the stream ended between step_start and step_finish.
 	InStep bool
-	// Compacted is true when opencode compacted the context during the run.
-	Compacted bool
-	// CompactedAtTokens and CompactedAtStep describe the step that filled the
-	// context, i.e. the one before opencode's summary step.
-	CompactedAtTokens int
-	CompactedAtStep   int
 	// LastTool and LastToolTarget describe the last tool call opencode
 	// reported, e.g. "read" and a file path.
 	LastTool       string
@@ -214,10 +205,6 @@ func (t Transcript) RootError() *EventError {
 func ParseOutput(stdout []byte) Transcript {
 	var t Transcript
 	var stepText []string
-	// prevStepTokens is the context size of the step before the last one.
-	// When opencode compacts, the last step is its summary, so this is the
-	// size that triggered compaction.
-	var prevStepTokens int
 	// keptCalls counts the tool calls stored in PerStep.
 	var keptCalls int
 
@@ -270,7 +257,6 @@ func ParseOutput(stdout []byte) Transcript {
 							CacheRead: event.Part.Tokens.Cache.Read, CacheWrite: event.Part.Tokens.Cache.Write,
 						}
 					}
-					prevStepTokens = t.LastStepTokens
 					t.LastStepTokens = event.Part.Tokens.used()
 				}
 			}
@@ -286,11 +272,6 @@ func ParseOutput(stdout []byte) Transcript {
 				continue
 			}
 			if event.Part.Synthetic || !t.InStep {
-				if event.Part.Synthetic && event.Part.Metadata["compaction_continue"] == true && !t.Compacted {
-					t.Compacted = true
-					t.CompactedAtTokens = prevStepTokens
-					t.CompactedAtStep = max(t.Steps-1, 0)
-				}
 				t.Answer = ""
 				continue
 			}

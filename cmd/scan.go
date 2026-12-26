@@ -30,12 +30,14 @@ import (
 
 // scanDeps are the parts of `pergent scan` a test replaces. A nil field is
 // the real one: os.Getenv, os.Stdout, os.Stderr, runner.Run,
-// runner.ReadStats, a 30-second ticker and SIGTERM/SIGINT.
+// runner.ReadStats, runner.ReadCompactions, a 30-second ticker and
+// SIGTERM/SIGINT.
 type scanDeps struct {
 	Getenv         func(string) string
 	Stdout, Stderr io.Writer
 	Run            func(context.Context, runner.Options) runner.RunResult
 	Stats          func(context.Context, string) (runner.Stats, error)
+	Compactions    func(ctx context.Context, dataDir, sessionID string) (runner.Compaction, error)
 	Tick           <-chan time.Time
 	Signals        <-chan os.Signal
 }
@@ -82,7 +84,9 @@ var (
 	// signalStatsTimeout replaces it after a signal. The worst case after a
 	// signal is about 35 seconds (opencode's 10-second wait, this read and a
 	// 20-second delivery), so the Job's grace period must be at least 60
-	// seconds, as pergent.sh sets it.
+	// seconds, as pergent.sh sets it. A signal while the session is read for
+	// its compactions costs less, about 30 seconds: this read is over by then,
+	// and the signal stops that one, with the same 10-second wait.
 	signalStatsTimeout = 5 * time.Second
 )
 
@@ -107,7 +111,9 @@ type scanInputs struct {
 	maxTurns, subTurns int
 	// contextLimit and outputLimit are in tokens, 0 for the model's own.
 	contextLimit, outputLimit int
-	timeout                   time.Duration
+	// compaction lets opencode summarize a full context and continue.
+	compaction bool
+	timeout    time.Duration
 	// budget is PERGENT_TOKEN_BUDGET, 0 for none.
 	budget    int64
 	keepProxy bool
@@ -128,6 +134,7 @@ func scanMain(args []string) {
 func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 	var in scanInputs
 	var resultPath, resultURL, cats string
+	var compaction bool
 	flags := flag.NewFlagSet("pergent scan", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&in.repoPath, "repo-path", "", "With --source-url, an empty folder pergent fills; without it, the top of a clone (required)")
@@ -140,10 +147,16 @@ func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 	flags.IntVar(&in.subTurns, "max-subagent-turns", 0, "Each sub-agent's step limit, 5 to 300 (default: the manifest's)")
 	flags.IntVar(&in.contextLimit, "context-limit", 0, "Model context window in tokens, only for models opencode has no limits for ($PERGENT_CONTEXT_LIMIT)")
 	flags.IntVar(&in.outputLimit, "output-limit", 0, "Max output tokens of one model reply, thinking included, only for models opencode has no limits for; 64000 is enough for a scan ($PERGENT_OUTPUT_LIMIT)")
+	flags.BoolVar(&compaction, "compaction", false, "Summarize the conversation and continue when the model's context is full (off by default; $PERGENT_COMPACTION)")
 	flags.DurationVar(&in.timeout, "timeout", defaultScanTimeout, "Max wall-clock time of the scan, download included, 10m to 6h")
 	flags.StringVar(&resultPath, "result", "", "Write the envelope JSON to this file, or - for stdout")
 	flags.StringVar(&resultURL, "result-url", "", "POST the envelope JSON here, with PERGENT_RESULT_TOKEN as the bearer token")
 	parseErr := flags.Parse(args)
+	compactionSet := false
+	flags.Visit(func(f *flag.Flag) { compactionSet = compactionSet || f.Name == "compaction" })
+	// Read before the checks, so the envelope of a usage error has it too.
+	var compactionErr error
+	in.compaction, compactionErr = config.ResolveBool(compaction, compactionSet, "PERGENT_COMPACTION", false, getenv)
 
 	in.target = result.Target{Path: resultPath}
 	in.token = getenv("PERGENT_RESULT_TOKEN")
@@ -201,6 +214,9 @@ func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 	if in.outputLimit, err = config.ResolveLimit(in.outputLimit, "PERGENT_OUTPUT_LIMIT", "output-limit", getenv); err != nil {
 		return usage("%v", err)
 	}
+	if compactionErr != nil {
+		return usage("%v", compactionErr)
+	}
 	if _, err := config.ExtraEnvNames(getenv(config.ExtraEnvVar)); err != nil {
 		return usage("%v", err)
 	}
@@ -254,6 +270,9 @@ func runScan(ctx context.Context, args []string, d scanDeps) int {
 	}
 	if d.Stats == nil {
 		d.Stats = runner.ReadStats
+	}
+	if d.Compactions == nil {
+		d.Compactions = runner.ReadCompactions
 	}
 	if d.Signals == nil {
 		sigs := make(chan os.Signal, 1)
@@ -328,6 +347,9 @@ func (s *scanner) end(in scan.EndInput) bool {
 	in.Commit, in.Manifest = s.commit, s.manifest
 	in.Categories, in.ContinueIgnored = s.in.categories, s.continueIgnored
 	in.Usage = scan.UsageFrom(nil, "", runner.Usage{})
+	if s.in.compaction {
+		in.Compaction = &runner.Compaction{}
+	}
 	body, env := scan.Build(in)
 	s.logger.Printf("scan: %s: %s", env.Status, env.Reason)
 	return s.send(body)
@@ -434,10 +456,19 @@ func (s *scanner) scan(ctx context.Context) int {
 		return s.setupFailed(causeWork, err.Error())
 	}
 	defer os.RemoveAll(dataDir)
+	task := m.TaskLine(scan.TaskValues{Skill: in.skillDir, Target: root, Commit: s.commit,
+		Output: outDir, Prior: pr.Run,
+		Categories: in.categories, ChangedFiles: pr.ChangedFiles})
+	prompt := string(entry)
+	if in.compaction {
+		// A summary drops the task message, not the agent prompt.
+		prompt = strings.TrimRight(prompt, "\n") + "\n\n" + config.AfterSummarySection(task, nil, config.ScanSummaryRule) + "\n"
+	}
 	cfgPath, cleanup, err := config.GenerateScanConfig(config.ScanOptions{
 		MaxSteps: in.maxTurns, SubagentSteps: in.subTurns,
-		ContextLimit: in.contextLimit, OutputLimit: in.outputLimit, Prompt: string(entry),
-		Tools: m.Tools, OutputDir: outDir, SkillDir: in.skillDir,
+		ContextLimit: in.contextLimit, OutputLimit: in.outputLimit, Prompt: prompt,
+		Compaction: in.compaction,
+		Tools:      m.Tools, OutputDir: outDir, SkillDir: in.skillDir,
 	})
 	if err != nil {
 		return s.setupFailed(causeConfig, err.Error())
@@ -451,10 +482,8 @@ func (s *scanner) scan(ctx context.Context) int {
 	opts := runner.Options{
 		SkillName:  m.Name,
 		ConfigPath: cfgPath,
-		Message: m.TaskLine(scan.TaskValues{Skill: in.skillDir, Target: root, Commit: s.commit,
-			Output: outDir, Prior: pr.Run,
-			Categories: in.categories, ChangedFiles: pr.ChangedFiles}),
-		RepoPath: root,
+		Message:    task,
+		RepoPath:   root,
 		// The download counts against --timeout.
 		Timeout:    max(in.timeout-time.Since(start), time.Second),
 		StepLimit:  in.maxTurns,
@@ -484,14 +513,26 @@ func (s *scanner) scan(ctx context.Context) int {
 		}
 	}
 	stats, source := s.finalStats(u.pending, u.last, dataDir)
+	usage, cause := scan.UsageFrom(stats, source, u.stream), ended.Cause
+	var compaction *runner.Compaction
+	if in.compaction {
+		// The follow-up continues the first run's session, so one read has both.
+		c := s.readCompactions(ctx, dataDir, res.SessionID)
+		model := config.EnvModel()
+		compaction, usage = &c, usage.AddCompaction(model.Provider, model.Model, c.Usage)
+		if cause = c.RootCause(cause); stop == scan.StopFailed && cause != nil {
+			kind = cause.Kind
+		}
+	}
 	body, env := scan.Build(scan.EndInput{
 		Commit:        s.commit,
 		Stop:          stop,
 		FailKind:      kind,
-		OutputLimited: ended.Cause != nil && ended.Cause.OutputLimited(),
+		OutputLimited: cause != nil && cause.OutputLimited(),
 		Out:           scan.Convert(m, schema, outDir),
 		State:         scan.ReadState(m, outDir),
-		Usage:         scan.UsageFrom(stats, source, u.stream),
+		Usage:         usage,
+		Compaction:    compaction,
 		FollowUp:      asked,
 		Manifest:      m,
 		Categories:    in.categories, ContinueIgnored: s.continueIgnored,
@@ -870,6 +911,25 @@ func (s *scanner) statsFailed(err error) {
 		s.logger.Printf("warning: reading opencode stats: %s; usage counts the main session until a read works",
 			redact.String(err.Error()))
 	}
+}
+
+// readCompactions returns what the scan's session says about compactions. ctx
+// is the scan's own, which a signal ends and --timeout does not: a scan that
+// timed out is still read. After a signal it reads nothing. A run that named no
+// session has none.
+func (s *scanner) readCompactions(ctx context.Context, dataDir, sessionID string) runner.Compaction {
+	if sessionID == "" {
+		return runner.Compaction{}
+	}
+	if s.signalled.Load() {
+		return runner.Compaction{Unread: true}
+	}
+	c, err := s.d.Compactions(ctx, dataDir, sessionID)
+	if err != nil {
+		s.logger.Printf("warning: could not check if the context was compacted: %s", redact.String(err.Error()))
+		return runner.Compaction{Unread: true}
+	}
+	return c
 }
 
 // overBudget reports whether the 5-part token total, the higher of the

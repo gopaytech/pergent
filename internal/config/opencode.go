@@ -54,6 +54,20 @@ type openCodeConfig struct {
 
 type openCodeCompaction struct {
 	Auto bool `json:"auto"`
+	// Background is left out when nil, so the config with compaction off is
+	// as it was before the setting.
+	Background *bool `json:"background,omitempty"`
+}
+
+// compactionConfig is the config's compaction block. Off, a full context ends
+// the run with a context overflow error, which pergent reports as the failure
+// cause. On, opencode summarizes the conversation and goes on in the same run,
+// with no background summaries: an unused one still costs tokens.
+func compactionConfig(on bool) openCodeCompaction {
+	if !on {
+		return openCodeCompaction{}
+	}
+	return openCodeCompaction{Auto: true, Background: new(bool)}
 }
 
 type openCodeProvider struct {
@@ -102,6 +116,8 @@ type OpenCodeOptions struct {
 	// OutputLimit is the most tokens one reply may use, thinking included,
 	// when > 0; otherwise opencode uses its registry value or its own default.
 	OutputLimit int
+	// Compaction lets opencode summarize a full context and continue.
+	Compaction bool
 	// Prompt is the agent's system prompt.
 	Prompt string
 	// RepoPath is where AGENTS.md/CLAUDE.md are looked up when
@@ -293,11 +309,7 @@ func GenerateOpenCodeConfigWith(o OpenCodeOptions) (string, func(), error) {
 			},
 		},
 		Permission: permission,
-		// Auto-compaction summarises the conversation when the context fills
-		// and then prompts the model to continue, which can end a run with no
-		// review. With it off, an overflow ends the run with a
-		// context overflow error, which pergent reports as the failure cause.
-		Compaction: openCodeCompaction{Auto: false},
+		Compaction: compactionConfig(o.Compaction),
 		// opencode 2 never starts language servers. Before it, the read tool
 		// started them whatever the permissions said, and a server can be a
 		// program from the reviewed repo (opencode prefers its

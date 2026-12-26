@@ -361,6 +361,7 @@ func agentRequest(in *agentInputs, run review.RunFunc) review.Request {
 		MaxTurns:     in.Review.MaxTurns,
 		ContextLimit: in.Review.ContextLimit,
 		OutputLimit:  in.Review.OutputLimit,
+		Compaction:   in.Review.Compaction,
 		Dismissals:   in.Dismissals,
 		CheckDeleted: in.Review.CheckDeleted,
 		Rules:        in.Rules,
@@ -423,7 +424,7 @@ func parseAgent(args []string, getenv func(string) string) (agentInputs, *result
 		timeout                                              time.Duration
 		local, previousReview                                bool
 		platformFlag, baseBranch                             string
-		checkDeleted, noBuiltInRules                         bool
+		checkDeleted, noBuiltInRules, compaction             bool
 		builtInRules                                         string
 	)
 
@@ -459,6 +460,7 @@ func parseAgent(args []string, getenv func(string) string) (agentInputs, *result
 	flags.IntVar(&conc, "concurrency", 0, "Max opencode runs in flight at once (default 4)")
 	flags.DurationVar(&timeout, "timeout", 0, "Max wall-clock time for the whole review (default 10m)")
 	flags.BoolVar(&checkDeleted, "check-deleted", false, "Review deleted files and check what still uses deleted and renamed files (off by default)")
+	flags.BoolVar(&compaction, "compaction", false, "Summarize the conversation and continue when the model's context is full (off by default; $PERGENT_COMPACTION)")
 	flags.BoolVar(&in.multiReview, "multi-review", false, "Merge the --reviewer results into one result, with one judge run per skill on the OPENCODE_* model")
 	flags.Var(&in.reviewerPaths, "reviewer", "A reviewer's agent result, outside --repo-path; repeat it in reviewer order (1 to 5)")
 	flags.BoolVar(&in.noJudge, "no-judge", false, "With --multi-review: run no model; merge by file, line and title")
@@ -597,6 +599,8 @@ func parseAgent(args []string, getenv func(string) string) (agentInputs, *result
 		NoBuiltInRulesSet: set["no-built-in-rules"],
 		BuiltInRules:      builtInRules,
 		BuiltInRulesSet:   set["built-in-rules"],
+		Compaction:        compaction,
+		CompactionSet:     set["compaction"],
 	})
 	if err != nil {
 		return usage("%v", err)

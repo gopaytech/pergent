@@ -140,3 +140,42 @@ func TestEncodeUsage(t *testing.T) {
 		t.Errorf("tools = %v, want []", step["tools"])
 	}
 }
+
+func TestRunCompactionJSON(t *testing.T) {
+	run := usageRun()
+	run.Compaction = &runner.Compaction{Count: 1, Usage: runner.Usage{Input: 7000},
+		Failure: &runner.EventError{Name: "provider.quota", Message: "SECRETMESSAGE", ResponseBody: "SECRETBODY"}}
+	sr := review.SkillResult{Skill: "s", Verdict: review.NoBlockingIssues, Runs: []review.RunUsage{run}}
+	b, err := Encode(Build(testMeta(), []review.SkillResult{sr}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage, err := EncodeUsage([]review.SkillResult{sr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range [][]byte{b, usage} {
+		got := decode(t, out)["skills"].([]any)[0].(map[string]any)["runs"].([]any)[0].(map[string]any)
+		if want := map[string]any{"count": 1.0, "unread": false}; !reflect.DeepEqual(got["compaction"], want) {
+			t.Errorf("compaction = %v, want %v", got["compaction"], want)
+		}
+		// The run's usage already has the summary's tokens.
+		if in := got["tokens"].(map[string]any)["input"]; in != 10.0 {
+			t.Errorf("tokens.input = %v, want the run's 10", in)
+		}
+		if bytes.Contains(out, []byte("SECRET")) {
+			t.Errorf("the failed summary's error is in the result: %s", out)
+		}
+	}
+}
+
+func TestResultWithoutCompaction(t *testing.T) {
+	sr := review.SkillResult{Skill: "s", Verdict: review.NoBlockingIssues, Runs: []review.RunUsage{usageRun()}}
+	b, err := Encode(Build(testMeta(), []review.SkillResult{sr}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte("compaction")) {
+		t.Errorf("the result names compaction: %s", b)
+	}
+}

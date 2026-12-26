@@ -2,8 +2,13 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -109,5 +114,68 @@ func TestCommentOptions(t *testing.T) {
 	local := config.Config{Local: true, GitHub: gh.GitHub}
 	if o = commentOptions(local); o.FileURL != nil || o.Commit != "" || o.Version != "v"+version {
 		t.Errorf("local options = %+v", o)
+	}
+}
+
+// platformMain is for a test of main() in CI mode on GitLab. main() runs in a
+// process of its own, which is the calling test run again, against a fake
+// GitLab whose merge request has the diffs in diffs, with script as the
+// opencode on its PATH. key names the variables that make the child. It returns
+// nil in the child, after main(), and the test must then return. In the parent
+// it returns a function that runs main() with args and env, where a later
+// entry wins, and gives the child's combined output.
+func platformMain(t *testing.T, key, diffs, script string) func(t *testing.T, args string, env ...string) []byte {
+	t.Helper()
+	repoVar, argsVar := "PERGENT_TEST_"+key+"_REPO", "PERGENT_TEST_"+key+"_ARGS"
+	if root := os.Getenv(repoVar); root != "" {
+		os.Args = append([]string{"pergent", "--platform", "gitlab", "--skill", "code-review", "--repo-path", root},
+			strings.Fields(os.Getenv(argsVar))...)
+		main()
+		return nil
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/user"):
+			fmt.Fprint(w, `{"id":1}`)
+		case strings.HasSuffix(r.URL.Path, "/diffs"):
+			fmt.Fprint(w, diffs)
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"id":2}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	run := "-test.run=^" + t.Name() + "$"
+	return func(t *testing.T, args string, env ...string) []byte {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], run)
+		cmd.Env = append(os.Environ(),
+			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			repoVar+"="+t.TempDir(),
+			argsVar+"="+args,
+			"GITLAB_TOKEN=test-token",
+			"CI_SERVER_URL="+srv.URL,
+			"CI_PROJECT_ID=1",
+			"CI_MERGE_REQUEST_IID=1",
+			"OPENCODE_PROVIDER=anthropic",
+			"OPENCODE_MODEL=claude-sonnet-4",
+			// The developer's own config is not the child's.
+			"OPENCODE_CONFIG=",
+		)
+		cmd.Env = append(cmd.Env, env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("main() failed: %v\n%s", err, out)
+		}
+		return out
 	}
 }

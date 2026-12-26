@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 
 	"github.com/gopaytech/pergent/internal/config"
@@ -35,6 +36,8 @@ type ModelStats struct {
 // maxStatsOutput caps the stats output pergent reads.
 const maxStatsOutput = 4 << 20
 
+// statsTokens are token counts as opencode's stats and its session export
+// print them.
 type statsTokens struct {
 	Input     int `json:"input"`
 	Output    int `json:"output"`
@@ -116,22 +119,41 @@ func (w *capWriter) Write(p []byte) (int, error) {
 }
 
 // ReadStats runs `opencode stats` on dataDir (a run's XDG_DATA_HOME, kept with
-// Options.DataDir) and returns what it reports. It reads the database file
-// itself (--standalone: no background service), from an empty directory, with
-// no key and no token in its environment.
+// Options.DataDir) and returns what it reports.
 func ReadStats(ctx context.Context, dataDir string) (Stats, error) {
-	work, err := os.MkdirTemp("", config.TempPrefix+"stats-")
+	out, err := readSaved(ctx, dataDir, maxStatsOutput, "stats", "--standalone", "--all", "--models", "--json")
 	if err != nil {
-		return Stats{}, fmt.Errorf("creating the stats directory: %w", err)
+		return Stats{}, err
+	}
+	return ParseStats(out)
+}
+
+// readSaved runs an opencode command that reads what a run saved in dataDir,
+// and returns its output, at most limit bytes. The command reads the database
+// file itself (args must have --standalone: no background service), from an
+// empty directory, with no key and no token in its environment. It gets empty
+// config and cache directories too: opencode creates both at the start, and
+// HOME can be read-only. No error holds text that opencode printed.
+func readSaved(ctx context.Context, dataDir string, limit int, args ...string) ([]byte, error) {
+	name := "opencode " + args[0]
+	work, err := os.MkdirTemp("", config.TempPrefix+args[0]+"-")
+	if err != nil {
+		return nil, fmt.Errorf("creating the directory of %s: %w", name, err)
 	}
 	defer os.RemoveAll(work)
 	state, err := newStateDir()
 	if err != nil {
-		return Stats{}, err
+		return nil, err
 	}
 	defer os.RemoveAll(state)
+	configHome, cacheHome := filepath.Join(state, "config"), filepath.Join(state, "cache")
+	for _, dir := range []string{configHome, cacheHome} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("creating a directory of %s: %w", name, err)
+		}
+	}
 
-	cmd := exec.CommandContext(ctx, "opencode", "stats", "--standalone", "--all", "--models", "--json")
+	cmd := exec.CommandContext(ctx, "opencode", args...)
 	cmd.Dir = work
 	cmd.WaitDelay = waitDelay
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -149,23 +171,27 @@ func ReadStats(ctx context.Context, dataDir string) (Stats, error) {
 		"PWD="+work,
 		"XDG_DATA_HOME="+dataDir,
 		"XDG_STATE_HOME="+state,
+		"XDG_CONFIG_HOME="+configHome,
+		"XDG_CACHE_HOME="+cacheHome,
 		"OPENCODE_DISABLE_AUTOUPDATE=true",
 		"OPENCODE_DISABLE_PROJECT_CONFIG=true",
 		"OPENCODE_CONFIG_PROJECT_DISABLE=true",
 		"OPENCODE_DISABLE_CLAUDE_CODE=true",
 	)
-	out := &capWriter{max: maxStatsOutput}
+	out := &capWriter{max: limit}
 	cmd.Stdout = out
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return Stats{}, fmt.Errorf("opencode stats stopped: %w", ctx.Err())
-		}
-		return Stats{}, fmt.Errorf("opencode stats failed: %w", err)
-	}
+	err = cmd.Run()
+	// Past the limit the write fails too, so this comes first.
 	if out.over {
-		return Stats{}, errors.New("opencode stats printed more than 4 MiB")
+		return nil, fmt.Errorf("%s printed more than %d MiB", name, limit>>20)
 	}
-	return ParseStats(out.buf.Bytes())
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%s stopped: %w", name, ctx.Err())
+		}
+		return nil, fmt.Errorf("%s failed: %w", name, err)
+	}
+	return out.buf.Bytes(), nil
 }
 
 // allowedEnvOnly returns the entries of env named in names.

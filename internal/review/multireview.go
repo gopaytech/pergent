@@ -343,7 +343,7 @@ func (r *reviewer) multiSkill(ctx context.Context, s skill.Skill, req MultiRevie
 	}
 	res.MultiReview = mr
 	res.Verdict = verdict(res)
-	res.Runs = runs.sorted()
+	res.takeRuns(runs)
 	res.Duration = time.Since(start)
 	return res
 }
@@ -414,7 +414,7 @@ func (r *reviewer) multiOne(ctx context.Context, s skill.Skill, req MultiReviewR
 	}
 	tagAll(&res, n)
 	res.Verdict = verdict(res)
-	res.Runs = runs.sorted()
+	res.takeRuns(runs)
 	res.Duration = time.Since(start)
 	return res
 }

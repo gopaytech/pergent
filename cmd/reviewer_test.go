@@ -356,6 +356,10 @@ func checkRunEnv(t *testing.T, runs *multiRuns, srv *resultServer, stderr string
 		if !slices.Contains(c.opts.ExcludeEnv, "PERGENT_RESULT_TOKEN") || slices.Contains(c.opts.ExcludeEnv, "OPENCODE_API_KEY") {
 			t.Errorf("run %v: ExcludeEnv = %v", c.files, c.opts.ExcludeEnv)
 		}
+		// The context a signal cancels, which runAgent also cancels when it ends.
+		if _, limited := c.opts.Stop.Deadline(); limited || c.opts.Stop.Err() != context.Canceled {
+			t.Errorf("run %v: Options.Stop = %v (deadline %v), want runAgent's own context", c.files, c.opts.Stop.Err(), limited)
+		}
 	}
 	if strings.Contains(stderr, judgeKey) {
 		t.Error("the key reached the log")

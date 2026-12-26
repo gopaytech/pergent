@@ -117,6 +117,25 @@ func TestScanConfigLimits(t *testing.T) {
 	}
 }
 
+func TestScanConfigCompaction(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		compaction bool
+		want       map[string]any
+	}{
+		{"off", false, map[string]any{"auto": false}},
+		{"on", true, map[string]any{"auto": true, "background": false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			o := scanOptions()
+			o.Compaction = tt.compaction
+			if got := scanConfig(t, o)["compaction"]; !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("compaction = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestScanConfigAgents(t *testing.T) {
 	cfg := scanConfig(t, scanOptions("bash", "write", "task"))
 	agents := scanAgents(t, cfg)

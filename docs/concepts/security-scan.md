@@ -34,9 +34,10 @@ stdout carries only the envelope, and only with `--result -`. All logs go to std
 | `--categories` / `$PERGENT_SCAN_CATEGORIES` | Optional. A comma list of category keys (see [Categories](#categories)). Empty or not set is a full scan. An unknown key, `other`, a key in another case, a duplicate or an empty item is a usage error. A skill whose output format is not `cloudflare-findings` can not use it: the scan fails at setup with exit 3 and the cause `categories need the security-audit skill`. A flag that is set wins over the variable. |
 | `--context-limit` / `$PERGENT_CONTEXT_LIMIT` | Optional. The model's context window in tokens, for a model opencode has no limits for. Empty or 0 means not set. Set both limits, or neither: when only one is set, pergent writes the other as 0, and opencode then ignores its own value for it. A negative value or text is a usage error. A flag that is not 0 wins over the variable. |
 | `--output-limit` / `$PERGENT_OUTPUT_LIMIT` | Optional. The most tokens one reply may use, thinking included. Same rules as `--context-limit`. |
+| `--compaction` / `$PERGENT_COMPACTION` | Optional, off by default. When the context is full, opencode writes a summary and the scan continues. When a summary fails, the scan is `failed`, or `partial` when it already wrote a valid report. For a model opencode does not know, set both `--context-limit` and `--output-limit`, or it compacts only after the provider refuses a prompt. `true` or `false`; other text is a usage error. A flag that is passed wins over the variable. |
 | `--max-turns` | The main agent's step limit, 5 to 1000. Default: the manifest's `steps.main`. |
 | `--max-subagent-turns` | Each sub-agent's step limit, 5 to 300. Default: the manifest's `steps.subagent`. |
-| `--timeout` | 10m to 6h, default 3h. The download counts against it. Give the Job a deadline of at least `--timeout` + 2 minutes. |
+| `--timeout` | 10m to 6h, default 3h. The download counts against it. Give the Job a deadline of at least `--timeout` + 3 minutes. |
 | `--result` / `--result-url` | As in `pergent agent`: a file (or `-` for stdout), or a URL that gets a POST with `PERGENT_RESULT_TOKEN` as the bearer token. At least one is required. A `--result` file inside `--repo-path` is refused. |
 | `OPENCODE_PROVIDER`, `OPENCODE_MODEL` | Required. `OPENCODE_API_KEY`, `OPENCODE_BASE_URL` and `OPENCODE_NPM` work as for a review. |
 | `PERGENT_TOKEN_BUDGET` | Optional positive whole number. See [Usage and the token budget](#usage-and-the-token-budget). Empty means no budget. `0`, a negative number or text is a usage error. |
@@ -162,6 +163,7 @@ A scan of an image older than v0.15.0 refuses the `continue` key. So pergent.sh 
   "coverage": { "done": 48, "planned": 48 },
   "categories": [],
   "continue_ignored": "",
+  "compaction": { "count": 1, "unread": false },
   "state": { "findings.json": "...", "coverage-ledger.json": "..." },
   "sarif": { "$schema": "...", "version": "2.1.0", "runs": [ { "tool": { "driver": { "name": "security-audit", "version": "<the skill's pinned commit>" } }, "results": [] } ] }
 }
@@ -176,6 +178,7 @@ A scan of an image older than v0.15.0 refuses the `continue` key. So pergent.sh 
 | `coverage` | From `coverage-ledger.json`: `planned` counts the units that are not `not_applicable` or `out_of_scope`, `done` the units that are `covered` or `candidate`. Both 0 when the ledger is missing or bad. A scan stopped early still reports it. |
 | `categories` | The category keys the run used, in key order. `[]` for a full scan. On every envelope, also a `failed` one. |
 | `continue_ignored` | `the skill changed` when the prior's `continue` key was not used, else `""`. On every envelope. |
+| `compaction` | Only with `--compaction` on; no key when it is off. `count` is how many times opencode replaced a full context of the main session with a summary. `unread` is `true` when pergent could not read the session, so `count` can be too low. A scan that never started opencode, or whose run named no session, has `{"count": 0, "unread": false}`. It never changes `status`. See [Compactions](#compactions). |
 | `state` | Each `state` file of the manifest found in the output folder: a regular file (a link is left out), valid UTF-8, at most 512 KiB, and at most 512 KiB together (later files in manifest order are left out first). pergent.sh passes it back in the next prior. |
 | `sarif` | Always one valid run, also for `failed`. At most 8 MiB and 5000 results: past either, results are cut from the lowest severity and `status` becomes `partial`. |
 
@@ -266,11 +269,20 @@ Each token count is never lower than the main session's own count. A failing rea
 
 `PERGENT_TOKEN_BUDGET` is a limit on the 5-part total (input + output + reasoning + cache read + cache write). After each read pergent takes the higher of the stats total and the main session's total, and stops opencode when it reaches the budget: the status is `partial`, `token budget reached`. The check runs when a read ends, not on each model step. A read starts every 30 seconds and can take 20 seconds, so a scan can go past the budget by what it uses in about 50 seconds.
 
+### Compactions
+
+With `--compaction`, pergent reads the session once after the last run, the follow-up included. Both runs share one session, so each summary counts once. The read stops after 15 seconds, and then waits at most 10 more for opencode to end. `--timeout` does not stop it. If it fails, pergent logs `warning: could not check if the context was compacted` with the reason and sets `unread`. The status stays the same.
+
+- **Tokens.** `opencode stats` does not count the tokens of a summary, and neither does the main session's count. pergent adds them to `usage.tokens` and to the row of the scan's model in `usage.models`, for every `usage.source`. Without a row for that model, it adds one with 0 steps. With no rows at all, only `usage.tokens` changes.
+- **Budget.** pergent reads the session after opencode ends, so the token budget does not count the summaries.
+- **Sub-agents.** Only the main session is read. A summary in a sub-agent's session is not in `count`, and its tokens are not in `usage`.
+- **A failed summary.** When a summary fails after the provider refused a prompt as too long, opencode reports only the refusal. pergent takes the summary's own error from the session, so `<kind>` in the `reason` is the same as for an error that opencode shows. A used-up quota gives `the model run failed: opencode_error`.
+
 ## Signals
 
 SIGTERM or SIGINT stops opencode. The envelope is still sent: `partial`, `cancelled`, with the findings the run wrote so far, the last usage (5 seconds for the last stats read, then the last poll) and a short delivery (one quick retry within 20 seconds). A signal during the download or the setup also ends the scan `partial`, `cancelled`, with no results; it is not a failure. The exit code is 0 when the envelope was delivered.
 
-The worst case from the signal to the end is about 35 seconds: up to 10 seconds for opencode to stop, 5 seconds for the stats read and 20 seconds for the delivery. So the Job's grace period (`terminationGracePeriodSeconds`) must be at least 60 seconds, which pergent.sh uses. The default 30 seconds is too short.
+The worst case from the signal to the end is about 35 seconds: up to 10 seconds for opencode to stop, 5 seconds for the stats read and 20 seconds for the delivery. With `--compaction`, a signal skips the read of the session, or stops one that has started. That takes at most 10 seconds plus the delivery, so the worst case stays the same. So the Job's grace period (`terminationGracePeriodSeconds`) must be at least 60 seconds, which pergent.sh uses. The default 30 seconds is too short.
 
 ## The image
 

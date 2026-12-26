@@ -167,6 +167,42 @@ func TestParseAgent_OK(t *testing.T) {
 	}
 }
 
+func TestAgentRequestCompaction(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	review := []string{"--repo-path", "/r", "--base", sha, "--head", sha, "--skills-dir", "/s", "--result", "-"}
+	multi := multiArgs("--multi-review", "--reviewer", "a.json", "--mr-dismissals", "m.json")
+	for _, tt := range []struct {
+		name  string
+		args  []string
+		extra []string
+		env   string
+		want  bool
+	}{
+		{"nothing set", review, nil, "", false},
+		{"env on", review, nil, "true", true},
+		{"flag on", review, []string{"--compaction"}, "", true},
+		{"flag off beats env on", review, []string{"--compaction=false"}, "true", false},
+		{"multi review", multi, []string{"--compaction"}, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PERGENT_COMPACTION", tt.env)
+			in, e := parseAgent(append(append([]string{}, tt.args...), tt.extra...), agentEnv(nil))
+			if e != nil {
+				t.Fatalf("parseAgent() error: %+v", e)
+			}
+			if got := agentRequest(&in, nil).Compaction; got != tt.want {
+				t.Errorf("Request.Compaction = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Setenv("PERGENT_COMPACTION", "maybe")
+	const want = `PERGENT_COMPACTION="maybe" is not true or false`
+	if _, e := parseAgent(review, agentEnv(nil)); e == nil || e.Code != result.CodeUsage || e.Message != want {
+		t.Errorf("parseAgent() = %+v, want the usage error %s", e, want)
+	}
+}
+
 func TestParseAgent_Usage(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	ok := []string{"--repo-path", "/r", "--base", sha, "--head", sha, "--skills-dir", "/s", "--result", "-"}

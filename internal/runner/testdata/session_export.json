@@ -1,0 +1,15 @@
+{
+  "info": {
+    "id": "ses_abc",
+    "title": "Review the change",
+    "tokens": {"input": 999999, "output": 999999, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+  },
+  "messages": [
+    {"type": "user", "id": "msg_1", "time": {"created": 1}, "text": "Review the attached diff."},
+    {"type": "assistant", "id": "msg_2", "time": {"created": 2}, "status": 7, "error": "not read", "content": [{"type": "text", "text": "\"type\": \"compaction\""}], "tokens": {"input": 90000, "output": 20, "reasoning": 0, "cache": {"read": 0, "write": 0}}},
+    {"type": "compaction", "id": "msg_3", "time": {"created": 3}, "status": "completed", "reason": "auto", "model": {"id": "big-model", "providerID": "acme"}, "summary": "## Objective\n- Review the change.", "cost": 0, "tokens": {"input": 7000, "output": 300, "reasoning": 40, "cache": {"read": 500, "write": 60}}},
+    {"type": "assistant", "id": "msg_4", "time": {"created": 4}, "content": [], "tokens": {"input": 95000, "output": 20, "reasoning": 0, "cache": {"read": 0, "write": 0}}},
+    {"type": "compaction", "id": "msg_5", "time": {"created": 5}, "status": "completed", "reason": "auto", "model": {"id": "big-model", "providerID": "acme"}, "summary": "## Objective\n- Review the change.", "cost": 0, "tokens": {"input": 8000, "output": 400, "reasoning": 0, "cache": {"read": 0, "write": 0}}},
+    {"type": "compaction", "id": "msg_6", "time": {"created": 6}, "status": "failed", "reason": "auto", "error": {"type": "provider.rate-limit", "message": "Too many requests", "status": 429, "response": {"body": "{\"error\":{\"code\":\"insufficient_quota\"}}"}}, "tokens": {"input": 100, "output": 20, "reasoning": 0, "cache": {"read": 0, "write": 0}}}
+  ]
+}

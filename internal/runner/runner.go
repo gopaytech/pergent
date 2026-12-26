@@ -26,12 +26,17 @@ type RunResult struct {
 	Status    Status
 	Output    string
 	Cause     *Cause
-	// Usage is the tokens used, summed over all attempts.
+	// Usage is the tokens used, summed over all attempts: their steps, and
+	// the summaries in Compaction.
 	Usage Usage
+	// Compaction is what the attempts' sessions say about compactions, summed.
+	// Nil when Options.Compaction is false.
+	Compaction *Compaction
 	// Opened are the paths the completing attempt's successful read, grep
 	// and glob calls worked on (see Transcript.Opened).
 	Opened []string
-	// Steps are every attempt's steps in order, Attempt counted from 1.
+	// Steps are every attempt's steps in order, Attempt counted from 1. A
+	// compaction's summary is not a step.
 	Steps []StepUsage
 	// ToolTotals counts the tool calls of every attempt.
 	ToolTotals ToolTotals
@@ -79,7 +84,19 @@ type Options struct {
 	// OnUsage, when set, is called after each finished step of the main
 	// session with the attempt's running total of tokens. A sub-agent's
 	// tokens are not in it: opencode's output carries the main session only.
+	// Neither are a compaction's summary tokens, which are read after the run.
 	OnUsage func(total Usage)
+	// Compaction reads the session after each attempt to count its
+	// compactions (RunResult.Compaction). Set it when the config turns
+	// compaction on. A session that Session continues is counted from its
+	// start, with what earlier runs did in it, and again for each retry: set
+	// Once too, or the sum counts it more than once.
+	Compaction bool
+	// Stop, when set, is a second context that stops the reading of the session
+	// when it is cancelled. A context whose deadline has passed no longer shows
+	// that its parent was cancelled, so a caller that puts a deadline on Run's
+	// context gives the parent here.
+	Stop context.Context
 	// Session, when set, is the opencode session the run continues: the
 	// message is a new prompt in it, in the same DataDir. opencode gets
 	// --continue, which takes the newest main session of the data dir. When
@@ -275,36 +292,44 @@ func Run(ctx context.Context, opts Options) RunResult {
 	if !opts.ReviewStart.IsZero() {
 		start = opts.ReviewStart
 	}
-	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	caller := ctx
+	ctx, cancel := context.WithTimeout(caller, opts.Timeout)
 	defer cancel()
 
 	prefix := opts.logPrefix()
 	var usage Usage
 	var steps []StepUsage
 	var totals ToolTotals
+	var compaction *Compaction
+	if opts.Compaction {
+		compaction = &Compaction{}
+	}
 	backoff := retryBackoff
 	for n := 1; ; n++ {
-		a := runAttempt(ctx, opts)
-		usage = usage.Add(a.transcript.Usage)
+		a := runAttempt(ctx, caller, opts)
+		usage = usage.Add(a.transcript.Usage).Add(a.compaction.Usage)
+		if compaction != nil {
+			*compaction = compaction.Add(a.compaction)
+		}
 		for _, s := range a.transcript.PerStep {
 			s.Attempt = n
 			steps = append(steps, s)
 		}
 		totals = totals.Add(a.transcript.ToolTotals)
-		status, cause := classify(a, opts, time.Since(start))
+		status, cause := classify(a, opts, a.ended.Sub(start))
 		if status == StatusCompleted {
-			return RunResult{SkillName: opts.SkillName, Status: status, Output: a.transcript.Answer, Usage: usage, Opened: a.transcript.Opened, Steps: steps, ToolTotals: totals, SessionID: a.transcript.SessionID}
+			return RunResult{SkillName: opts.SkillName, Status: status, Output: a.transcript.Answer, Usage: usage, Compaction: compaction, Opened: a.transcript.Opened, Steps: steps, ToolTotals: totals, SessionID: a.transcript.SessionID}
 		}
 
-		e := a.transcript.RootError()
+		e := EventError{Name: cause.ErrorName, Message: cause.ErrorMessage, StatusCode: cause.StatusCode}
 		limit := maxRetries
-		if e != nil && e.ProviderError() {
+		if e.ProviderError() {
 			limit = maxProviderRetries
 		}
 		// A quota, billing or auth error is not started again: opencode
 		// already waited out its own retries, and pergent.sh moves the review
 		// to another model for these.
-		retry := !opts.Once && cause.Kind == CauseOpencodeError && e != nil && e.Transient() && !Classify(*e).Fallback() && n <= limit
+		retry := !opts.Once && cause.Kind == CauseOpencodeError && e.Transient() && !cause.ProviderClass.Fallback() && n <= limit
 		if retry {
 			if deadline, _ := ctx.Deadline(); time.Until(deadline) <= backoff {
 				fmt.Fprintf(os.Stderr, prefix+"  Transient error, but not enough time left to retry: %s\n", redact.String(cause.Message()))
@@ -313,7 +338,7 @@ func Run(ctx context.Context, opts Options) RunResult {
 		}
 		if !retry {
 			cause.Attempts = n
-			return RunResult{SkillName: opts.SkillName, Status: status, Cause: cause, Usage: usage, Steps: steps, ToolTotals: totals, SessionID: a.transcript.SessionID}
+			return RunResult{SkillName: opts.SkillName, Status: status, Cause: cause, Usage: usage, Compaction: compaction, Steps: steps, ToolTotals: totals, SessionID: a.transcript.SessionID}
 		}
 
 		fmt.Fprintf(os.Stderr, prefix+"  Transient error: %s\n"+prefix+"  Retrying in %s (attempt %d of %d)\n",
@@ -321,15 +346,16 @@ func Run(ctx context.Context, opts Options) RunResult {
 		select {
 		case <-ctx.Done():
 			cause.Attempts = n
-			return RunResult{SkillName: opts.SkillName, Status: status, Cause: cause, Usage: usage, Steps: steps, ToolTotals: totals}
+			return RunResult{SkillName: opts.SkillName, Status: status, Cause: cause, Usage: usage, Compaction: compaction, Steps: steps, ToolTotals: totals}
 		case <-time.After(backoff):
 		}
 		backoff *= 2
 	}
 }
 
-// runAttempt starts opencode once and collects what it reported.
-func runAttempt(ctx context.Context, opts Options) attempt {
+// runAttempt starts opencode once and collects what it reported. caller is the
+// context Run got, without the run's own timeout.
+func runAttempt(ctx, caller context.Context, opts Options) attempt {
 	// runCtx also stops opencode when the model goes past the step limit:
 	// opencode tells the model to stop on the last step but doesn't enforce
 	// it, so a model that keeps calling tools would run until the timeout.
@@ -410,6 +436,7 @@ func runAttempt(ctx context.Context, opts Options) attempt {
 		timedOut:    errors.Is(ctx.Err(), context.DeadlineExceeded),
 		runErr:      err,
 		stderrLines: stderr.lastLines(stderrTailLines),
+		ended:       time.Now(),
 	}
 	// The parse also reads a last line with no newline, which the progress
 	// writer never gets.
@@ -441,6 +468,10 @@ func runAttempt(ctx context.Context, opts Options) attempt {
 			}
 			calls[j].Target = t
 		}
+	}
+	// Before the data directory is removed.
+	if opts.Compaction {
+		a.compaction = readAttempt(caller, opts, dataDir, a.transcript.SessionID)
 	}
 	return a
 }

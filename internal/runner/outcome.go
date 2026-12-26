@@ -92,12 +92,24 @@ type Cause struct {
 
 	// no_answer details. OutputUnread is set when the parse stopped at a line
 	// over the limit, so the rest of the output was never read.
-	OutputUnread      bool
-	FinishReason      string
-	EndedMidStep      bool
-	Compacted         bool
-	CompactedAtTokens int
-	CompactedAtStep   int
+	// Compactions is how many times opencode compacted the context.
+	OutputUnread bool
+	FinishReason string
+	EndedMidStep bool
+	Compactions  int
+}
+
+// setError makes e the error of the cause, with the kind and class it has.
+func (c *Cause) setError(e EventError) {
+	c.Kind, c.ProviderClass, c.ProviderStatus = CauseOpencodeError, ClassNone, 0
+	c.ErrorName, c.ErrorMessage, c.StatusCode = e.errorLabel(), e.errorText(), e.StatusCode
+	if e.contextFull() {
+		c.Kind = CauseContextOverflow
+		return
+	}
+	// A stop on a fallback-class error (runAttempt) does not end the caller's
+	// context, so it lands here, never as cancelled.
+	c.ProviderClass, c.ProviderStatus = Classify(e), e.StatusCode
 }
 
 // Message describes the cause in one or two sentences, suitable for the
@@ -106,12 +118,15 @@ func (c Cause) Message() string {
 	var msg string
 	switch c.Kind {
 	case CauseContextOverflow:
+		switch {
+		case EventError{Name: c.ErrorName}.compactionError():
+			msg = "The model's context was full, and opencode could not summarize it."
 		// The request that overflows fails before its step starts, so Steps
 		// counts the steps that came before it.
-		if c.LastStepTokens > 0 {
+		case c.LastStepTokens > 0:
 			msg = fmt.Sprintf("The model's context window overflowed after %s: the last completed step used %s tokens (limit: %s).",
 				plural(c.Steps, "step"), FormatInt(c.LastStepTokens), c.contextLimitText())
-		} else {
+		default:
 			msg = fmt.Sprintf("The model's context window overflowed on the first request: the skill prompt, diff and instructions alone exceed it (limit: %s).", c.contextLimitText())
 		}
 		if c.ErrorMessage != "" {
@@ -185,9 +200,9 @@ func (c Cause) Message() string {
 		case c.OutputUnread:
 			msg = fmt.Sprintf("opencode's output has a line over %d MB, which pergent does not read. It stopped reading after %s, so the rest of the run, including any review, was not seen.",
 				maxOutputLine>>20, plural(c.Steps, "step"))
-		case c.Compacted:
-			msg = fmt.Sprintf("opencode compacted the context at %s tokens after %s, and the run ended before the model produced a review.",
-				FormatInt(c.CompactedAtTokens), plural(c.CompactedAtStep, "step"))
+		case c.Compactions > 0:
+			msg = fmt.Sprintf("opencode compacted the context %s, and the run ended before the model produced a review.",
+				plural(c.Compactions, "time"))
 		case c.FinishReason == "length":
 			msg = fmt.Sprintf("The model's answer was cut off at its output token limit %s (finish reason: length).", c.atStep())
 		case c.EndedMidStep:
@@ -299,6 +314,11 @@ type attempt struct {
 	// wrongSession is set when the output named another session than
 	// Options.Session.
 	wrongSession bool
+	// ended is when the process ended, before the session was read.
+	ended time.Time
+	// compaction is what the session says about compactions, when
+	// Options.Compaction asks for it.
+	compaction Compaction
 }
 
 // classify turns one attempt into a result. elapsed is the time since the
@@ -334,24 +354,13 @@ func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
 	// exits 1. They take precedence: the process exit adds nothing.
 	if e := t.RootError(); e != nil {
 		c := base
-		c.ErrorName = e.errorLabel()
-		c.ErrorMessage = e.errorText()
-		c.StatusCode = e.StatusCode
-		c.Kind = CauseOpencodeError
-		if e.ContextOverflow() {
-			c.Kind = CauseContextOverflow
-		} else {
-			// A stop on a fallback-class error (runAttempt) does not end the
-			// caller's context, so it lands here, never as cancelled.
-			c.ProviderClass = Classify(*e)
-			c.ProviderStatus = e.StatusCode
-		}
+		c.setError(*e)
 		for _, other := range t.Errors {
 			if other != *e {
 				c.OtherErrors = append(c.OtherErrors, other.describe())
 			}
 		}
-		return StatusFailed, &c
+		return StatusFailed, a.compaction.RootCause(&c)
 	}
 
 	// On the last allowed step opencode tells the model to stop and summarise
@@ -402,9 +411,7 @@ func classify(a attempt, opts Options, elapsed time.Duration) (Status, *Cause) {
 	c.Kind = CauseNoAnswer
 	c.FinishReason = t.LastFinishReason
 	c.EndedMidStep = t.InStep
-	c.Compacted = t.Compacted
-	c.CompactedAtTokens = t.CompactedAtTokens
-	c.CompactedAtStep = t.CompactedAtStep
+	c.Compactions = a.compaction.Count
 	return StatusFailed, &c
 }
 

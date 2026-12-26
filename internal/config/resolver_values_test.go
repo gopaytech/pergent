@@ -45,7 +45,7 @@ func TestResolve_BadEnvValuesAreErrors(t *testing.T) {
 
 func TestResolve_EmptyEnvValuesMeanTheDefault(t *testing.T) {
 	setupValidGitHub(t)
-	for _, name := range []string{"PERGENT_MAX_TURNS", "PERGENT_CONCURRENCY", "PERGENT_TIMEOUT", "PERGENT_CONTEXT_LIMIT", "PERGENT_OUTPUT_LIMIT", "PERGENT_PREVIOUS_REVIEW"} {
+	for _, name := range []string{"PERGENT_MAX_TURNS", "PERGENT_CONCURRENCY", "PERGENT_TIMEOUT", "PERGENT_CONTEXT_LIMIT", "PERGENT_OUTPUT_LIMIT", "PERGENT_PREVIOUS_REVIEW", "PERGENT_COMPACTION"} {
 		t.Setenv(name, "")
 	}
 
@@ -53,8 +53,44 @@ func TestResolve_EmptyEnvValuesMeanTheDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve() error: %v", err)
 	}
-	if cfg.MaxTurns != 20 || cfg.Concurrency != 4 || cfg.ContextLimit != 0 || cfg.OutputLimit != 0 || cfg.PreviousReview {
+	if cfg.MaxTurns != 20 || cfg.Concurrency != 4 || cfg.ContextLimit != 0 || cfg.OutputLimit != 0 || cfg.PreviousReview || cfg.Compaction {
 		t.Errorf("cfg = %+v, want the defaults", cfg)
+	}
+}
+
+func TestResolve_Compaction(t *testing.T) {
+	setupValidGitHub(t)
+	on := Options{Compaction: true, CompactionSet: true}
+	off := Options{CompactionSet: true}
+	for _, tt := range []struct {
+		name, env string
+		opts      Options
+		want      bool
+		wantErr   string
+	}{
+		{name: "nothing set"},
+		{name: "env on", env: "true", want: true},
+		{name: "env off", env: "false"},
+		{name: "flag on", opts: on, want: true},
+		{name: "flag off beats env on", env: "true", opts: off},
+		{name: "flag on beats a bad env", env: "maybe", opts: on, want: true},
+		{name: "bad env", env: "maybe", wantErr: `PERGENT_COMPACTION="maybe" is not true or false`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PERGENT_COMPACTION", tt.env)
+			opts := tt.opts
+			opts.Skills, opts.Platform = []string{"./skills/code-review.md"}, "github"
+			for mode, resolve := range map[string]func(Options) (Config, error){"CI": Resolve, "agent": ResolveAgent} {
+				cfg, err := resolve(opts)
+				if tt.wantErr != "" {
+					if err == nil || err.Error() != tt.wantErr {
+						t.Errorf("%s: error = %v, want %q", mode, err, tt.wantErr)
+					}
+				} else if err != nil || cfg.Compaction != tt.want {
+					t.Errorf("%s: Compaction = %v, %v; want %v", mode, cfg.Compaction, err, tt.want)
+				}
+			}
+		})
 	}
 }
 

@@ -25,6 +25,16 @@ type ownConfigRun struct {
 	found  bool
 }
 
+// requireStop checks that a run of a review started with context.Background()
+// got that context to stop on. The review's own context has the budget as its
+// deadline, and does not show a signal that comes after it.
+func requireStop(t *testing.T, kind string, o runner.Options) {
+	t.Helper()
+	if o.Stop != context.Background() {
+		t.Errorf("%s run: Options.Stop = %v, want the context from before the budget", kind, o.Stop)
+	}
+}
+
 // In own-config mode (no OPENCODE_PROVIDER) pergent writes no opencode.json,
 // and the agent prompt lives only there. Every kind of run must carry its
 // prompt as an attached file instead, or the model gets "Review the attached
@@ -88,6 +98,7 @@ func TestOwnConfig_EveryRunCarriesItsPrompt(t *testing.T) {
 		if r.kind == "verify" {
 			want = verifyPrompt
 		}
+		requireStop(t, r.kind, r.opts)
 		if r.opts.ConfigPath != "" {
 			t.Errorf("%s run has a config %q, want own-config mode", r.kind, r.opts.ConfigPath)
 		}

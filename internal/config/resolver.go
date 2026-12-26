@@ -29,6 +29,8 @@ type Options struct {
 	CheckDeletedSet   bool // true when --check-deleted was explicitly passed on the command line
 	NoBuiltInRules    bool
 	NoBuiltInRulesSet bool // true when --no-built-in-rules was explicitly passed on the command line
+	Compaction        bool
+	CompactionSet     bool // true when --compaction was explicitly passed on the command line
 	BuiltInRules      string
 	BuiltInRulesSet   bool // true when --built-in-rules was explicitly passed on the command line
 }
@@ -77,6 +79,9 @@ type Config struct {
 	// CheckDeleted is --check-deleted / PERGENT_CHECK_DELETED (default false):
 	// the runs also look for what still refers to a file the change deleted.
 	CheckDeleted bool
+	// Compaction is --compaction / PERGENT_COMPACTION (default false):
+	// opencode summarizes a full context and continues.
+	Compaction bool
 	// NoBuiltInRules is --no-built-in-rules / PERGENT_NO_BUILT_IN_RULES
 	// (default false): the built-in path rules are left out of the list.
 	NoBuiltInRules bool
@@ -113,7 +118,7 @@ func Resolve(opts Options) (Config, error) {
 	cfg.RepoPath = resolveString(opts.RepoPath, "", ".")
 	cfg.Local = opts.Local
 
-	cfg.PreviousReview, err = resolveBool(opts.PreviousReview, opts.PreviousReviewSet, "PERGENT_PREVIOUS_REVIEW", false)
+	cfg.PreviousReview, err = ResolveBool(opts.PreviousReview, opts.PreviousReviewSet, "PERGENT_PREVIOUS_REVIEW", false, os.Getenv)
 	if err != nil {
 		return Config{}, err
 	}
@@ -122,7 +127,7 @@ func Resolve(opts Options) (Config, error) {
 		return Config{}, fmt.Errorf("previous-review requires platform mode (cannot be used with --local)")
 	}
 
-	if cfg.UseOpenCodeConfig, err = resolveBool(false, false, "PERGENT_USE_OPENCODE_CONFIG", false); err != nil {
+	if cfg.UseOpenCodeConfig, err = ResolveBool(false, false, "PERGENT_USE_OPENCODE_CONFIG", false, os.Getenv); err != nil {
 		return Config{}, err
 	}
 	// Without a provider pergent writes no opencode config, so none of the
@@ -204,9 +209,10 @@ const (
 )
 
 // ResolveAgent resolves the review settings agent mode uses: Timeout,
-// Concurrency, MaxTurns, ContextLimit, OutputLimit, CheckDeleted, NoBuiltInRules and
-// BuiltInRules (flags > PERGENT_* env > defaults, validated as Resolve does).
-// It never detects a platform, and leaves every other field empty.
+// Concurrency, MaxTurns, ContextLimit, OutputLimit, CheckDeleted, Compaction,
+// NoBuiltInRules and BuiltInRules (flags > PERGENT_* env > defaults,
+// validated as Resolve does). It never detects a platform, and leaves every
+// other field empty.
 func ResolveAgent(opts Options) (Config, error) {
 	return resolveReview(opts)
 }
@@ -235,10 +241,13 @@ func resolveReview(opts Options) (Config, error) {
 	if cfg.Timeout, err = resolveDuration(opts.Timeout, "PERGENT_TIMEOUT", 10*time.Minute); err != nil {
 		return Config{}, err
 	}
-	if cfg.CheckDeleted, err = resolveBool(opts.CheckDeleted, opts.CheckDeletedSet, "PERGENT_CHECK_DELETED", false); err != nil {
+	if cfg.CheckDeleted, err = ResolveBool(opts.CheckDeleted, opts.CheckDeletedSet, "PERGENT_CHECK_DELETED", false, os.Getenv); err != nil {
 		return Config{}, err
 	}
-	if cfg.NoBuiltInRules, err = resolveBool(opts.NoBuiltInRules, opts.NoBuiltInRulesSet, "PERGENT_NO_BUILT_IN_RULES", false); err != nil {
+	if cfg.NoBuiltInRules, err = ResolveBool(opts.NoBuiltInRules, opts.NoBuiltInRulesSet, "PERGENT_NO_BUILT_IN_RULES", false, os.Getenv); err != nil {
+		return Config{}, err
+	}
+	if cfg.Compaction, err = ResolveBool(opts.Compaction, opts.CompactionSet, "PERGENT_COMPACTION", false, os.Getenv); err != nil {
 		return Config{}, err
 	}
 	names := opts.BuiltInRules
@@ -421,13 +430,14 @@ func resolveString(flag string, envKey string, defaultVal string) string {
 	return defaultVal
 }
 
-// resolveBool returns flagVal when the flag was set, else the boolean in
-// envKey, else defaultVal. A variable that is not a boolean is an error.
-func resolveBool(flagVal bool, flagSet bool, envKey string, defaultVal bool) (bool, error) {
+// ResolveBool returns flagVal when the flag was set, else the boolean in
+// envKey as getenv reads it, else defaultVal. A variable that is not a boolean
+// is an error.
+func ResolveBool(flagVal, flagSet bool, envKey string, defaultVal bool, getenv func(string) string) (bool, error) {
 	if flagSet {
 		return flagVal, nil
 	}
-	if env := os.Getenv(envKey); env != "" {
+	if env := getenv(envKey); env != "" {
 		v, err := strconv.ParseBool(env)
 		if err != nil {
 			return false, fmt.Errorf("%s=%q is not true or false", envKey, env)

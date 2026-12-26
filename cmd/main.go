@@ -67,7 +67,7 @@ func main() {
 	var baseBranch string
 	var testMode bool
 	var previousReview bool
-	var checkDeleted bool
+	var checkDeleted, compaction bool
 	var usageFile string
 	var graphFile string
 	var rulesFile string
@@ -88,6 +88,7 @@ func main() {
 	flag.BoolVar(&testMode, "test", false, "Test opencode connection by sending a hello prompt")
 	flag.BoolVar(&previousReview, "previous-review", false, "Attach pergent's previous review comment as context (platform mode only)")
 	flag.BoolVar(&checkDeleted, "check-deleted", false, "Review deleted files and check what still uses deleted and renamed files (off by default)")
+	flag.BoolVar(&compaction, "compaction", false, "Summarize the conversation and continue when the model's context is full (off by default; $PERGENT_COMPACTION)")
 	flag.StringVar(&usageFile, "usage-file", "", "Write each opencode run's tokens, steps and tool use as JSON to this file (off by default)")
 	flag.StringVar(&graphFile, "graph", os.Getenv("PERGENT_GRAPH"), "A pergent-graph/v1 file of the default branch; each batch run gets the callers and callees of the code it changes (off by default)")
 	flag.StringVar(&rulesFile, "rules", os.Getenv("PERGENT_RULES"), "A JSON list of path rules, in place of .pergent/rules.yaml from the base branch")
@@ -96,6 +97,7 @@ func main() {
 	flag.Parse()
 
 	previousReviewSet, concurrencySet, checkDeletedSet, noBuiltInRulesSet, builtInRulesSet := false, false, false, false, false
+	compactionSet := false
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "built-in-rules":
@@ -104,6 +106,8 @@ func main() {
 			noBuiltInRulesSet = true
 		case "check-deleted":
 			checkDeletedSet = true
+		case "compaction":
+			compactionSet = true
 		case "previous-review":
 			previousReviewSet = true
 		case "concurrency":
@@ -137,12 +141,17 @@ func main() {
 		NoBuiltInRulesSet: noBuiltInRulesSet,
 		BuiltInRules:      builtInRules,
 		BuiltInRulesSet:   builtInRulesSet,
+		Compaction:        compaction,
+		CompactionSet:     compactionSet,
 	})
 	if err != nil {
 		log.Fatalf("config error: %v", err)
 	}
 	for _, w := range cfg.Warnings {
 		log.Printf("warning: %s", w)
+	}
+	if cfg.Compaction && !config.GeneratesConfig() {
+		log.Print("Warning: --compaction has no effect: opencode runs with its own config")
 	}
 	versionWarning, versionErr := checkOpencodeVersion(ctx)
 	if versionErr != nil {
@@ -224,6 +233,7 @@ func main() {
 		MaxTurns:     cfg.MaxTurns,
 		ContextLimit: cfg.ContextLimit,
 		OutputLimit:  cfg.OutputLimit,
+		Compaction:   cfg.Compaction,
 		Previous:     previous,
 		Description:  description,
 		CheckDeleted: cfg.CheckDeleted,

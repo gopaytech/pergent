@@ -17,6 +17,24 @@ type Run struct {
 	Tokens      Tokens       `json:"tokens"`
 	ToolTotals  ToolTotals   `json:"tool_totals"`
 	Steps       []Step       `json:"steps"`
+	Compaction  *Compaction  `json:"compaction,omitempty"`
+}
+
+// Compaction is how many times opencode summarized a full context. It is nil
+// when compaction was off. The error of a failed summary is never in it.
+type Compaction struct {
+	Count int `json:"count"`
+	// Unread is true when the session could not be read, so Count may be too
+	// low.
+	Unread bool `json:"unread"`
+}
+
+// CompactionOf converts what the runner read. Nil stays nil.
+func CompactionOf(c *runner.Compaction) *Compaction {
+	if c == nil {
+		return nil
+	}
+	return &Compaction{Count: c.Count, Unread: c.Unread}
 }
 
 // Attachment is one file attached to a run.
@@ -92,7 +110,8 @@ func buildRuns(runs []review.RunUsage) []Run {
 				Glob: toolUse(r.ToolTotals.Glob), List: toolUse(r.ToolTotals.List),
 				Other: toolUse(r.ToolTotals.Other),
 			},
-			Steps: make([]Step, len(r.Steps)),
+			Steps:      make([]Step, len(r.Steps)),
+			Compaction: CompactionOf(r.Compaction),
 		}
 		for j, a := range r.Attachments {
 			run.Attachments[j] = Attachment{Name: a.Name, Bytes: a.Bytes}

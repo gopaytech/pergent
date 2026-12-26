@@ -1086,16 +1086,22 @@ func newScanE2E(t *testing.T, m *fakeModel, tools ...string) scanE2E {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(s.dataDir) })
-	cfg, cleanup, err := config.GenerateScanConfig(config.ScanOptions{
-		MaxSteps: 20, SubagentSteps: 10, Prompt: scanMainMarker,
-		Tools: tools, OutputDir: s.out, SkillDir: s.skill,
-	})
+	s.config = s.generateConfig(t, config.ScanOptions{Tools: tools})
+	return s
+}
+
+// generateConfig writes the scan config of s. o holds what varies between
+// scans: the tools, the limits and the compaction setting.
+func (s scanE2E) generateConfig(t *testing.T, o config.ScanOptions) string {
+	t.Helper()
+	o.MaxSteps, o.SubagentSteps, o.Prompt = 20, 10, scanMainMarker
+	o.OutputDir, o.SkillDir = s.out, s.skill
+	cfg, cleanup, err := config.GenerateScanConfig(o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
-	s.config = cfg
-	return s
+	return cfg
 }
 
 func (s scanE2E) options(onUsage func(runner.Usage)) runner.Options {
