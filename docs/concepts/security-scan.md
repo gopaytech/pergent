@@ -232,7 +232,7 @@ pergent sends it only when all of these are true:
 | The skill's format is `cloudflare-findings`. | The message names `report-schema.json`. |
 | pergent knows the session, the token budget is not reached, and at least 1 minute of `--timeout` is left. | |
 
-A model that wrote an early `findings.json` and then stops gets no follow-up, because the file is there. The scan is `partial`, `the skill did not mark the run complete`.
+A model that wrote an early `findings.json` and then stops gets no follow-up, because the file is there. If the file is valid and the run is not marked complete, the scan is `partial`, `the skill did not mark the run complete`. If the file is not valid, the scan is `failed`, or `partial` when pergent read a valid version earlier (see [Status](#status)).
 
 The follow-up gets the time left of `--timeout`, and the steps left: the step limit less the steps used, at least 20, never more than the step limit. There is never a second follow-up. The log shows `scan: findings.json is missing after step N; asking the model once more`, and `scan: findings.json written after the follow-up` when the file is there after it.
 
@@ -242,7 +242,7 @@ A report written after the follow-up is never `complete`, even when the skill ma
 |---|---|
 | Is stopped by a signal or the token budget | `partial`, `cancelled` or `token budget reached` |
 | Fails or times out, and `findings.json` is there now | `partial`, by the stop table above, plus the follow-up reason |
-| Fails or times out, and `findings.json` is still missing | `failed`, `findings.json is missing`, as without a follow-up |
+| Fails or times out, and `findings.json` is still missing | `failed`, `findings.json is missing`, as without a follow-up. It is `partial` when pergent read a valid version earlier (see [Status](#status)). |
 
 `usage` counts both runs. The `opencode stats` read after the run covers both, since they share the data folder. The main session's count adds both runs, and so does the token budget.
 
@@ -250,7 +250,7 @@ A report written after the follow-up is never `complete`, even when the skill ma
 
 A scan can take hours. With `PERGENT_SCAN_UPDATE_URL` set, pergent sends the findings while opencode still runs.
 
-**The model decides when.** The task line tells it that it may write `findings.json` before the audit is done, and update it as often as it wants. pergent never asks for an early version.
+**The model decides when.** The task line of `security-audit` tells it that it may write `findings.json` before the audit is done, and update it as often as it wants. Every scan has this text, also when the variable is empty. pergent never asks for an early version.
 
 **pergent checks every 30 seconds.** It reads `findings.json` with the same rules as at the end, and sends each new valid version once. When the model writes 2 versions between 2 checks, only the last one is sent. A version that is not valid yet is not sent, and the log says so once. Two checks never run at the same time. The checks go on during a [follow-up](#when-findingsjson-is-missing).
 
@@ -261,15 +261,15 @@ An update is one POST with a limit of 30 seconds. It has no retry of its own. Th
 | 2xx | This version is sent. |
 | 401, 404, 405, 409 | It sends no more updates in this scan. |
 | 413, 422 | It skips this version, and sends the next one. |
-| Any other answer, or none | It tries again at the next check. |
+| Any other answer, or none | It tries again at the next check, if the file still has this version. A newer valid version is sent instead. |
 
-An update is the same [envelope](#the-envelope) as the final result, with the same redaction and size limits. Its `status` is `partial` and its `reason` is `the scan is still running`. It holds the findings, the coverage, the state files and the tokens used so far. With `--compaction` on, `compaction` is `{"count": 0, "unread": true}`, because pergent reads the session only at the end.
+An update is the same [envelope](#the-envelope) as the final result, with the same redaction and size limits. Its `status` is `partial` and its `reason` starts with `the scan is still running`. When the SARIF was cut, `; the SARIF was cut to fit the size limit` comes after it. The update holds the findings, the coverage, the state files and the tokens used so far. With `--compaction` on, `compaction` is `{"count": 0, "unread": true}`, because pergent reads the session only at the end.
 
 An update never changes the exit code or how the final result is delivered. When opencode ends, pergent stops an update that is under way, so the final result does not wait for it.
 
 **Only a `cloudflare-findings` skill sends updates.** Such a skill marks its run complete in `run-metadata.json`, so an early file alone never makes a scan `complete`. A `sarif` skill has no such mark, and pergent takes any valid file as a complete run. An early file could then make a scan that stopped too soon look complete.
 
-When the variable is empty, pergent reads no findings during the scan, and a broken `findings.json` at the end fails the scan as before.
+**When the variable is empty**, pergent reads no findings during the scan and sends nothing early, although the task line says that each valid version is reported right away. The findings come with the final result. If `findings.json` is broken at the end, there is no earlier version to use. A model that wrote an early file and then stops gets no follow-up, as with the variable set.
 
 ## SARIF results
 
