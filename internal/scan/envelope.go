@@ -31,6 +31,8 @@ const (
 	// reasonFollowUp is why a report written only after pergent asked for it
 	// is never complete: the model may have lost track of what it found.
 	reasonFollowUp   = "the report was written only after a follow-up message"
+	reasonRunning    = "the scan is still running"
+	reasonEarlier    = "the findings are from an earlier update"
 	reasonStartFmt   = "the scan could not start: "
 	reasonModelFails = "the model run failed: "
 	reasonDownload   = "the source could not be downloaded"
@@ -98,6 +100,7 @@ const (
 	StopFailed              // opencode failed on its own
 	StopSetup               // a failure before opencode ran
 	StopSource              // the source could not be used
+	StopRunning             // the run has not ended: this is an update
 )
 
 // EndInput is everything Build needs.
@@ -124,6 +127,10 @@ type EndInput struct {
 	// compaction was off. It never changes the status. Its tokens must be in
 	// Usage already (AddCompaction).
 	Compaction *runner.Compaction
+	// Earlier is the last valid version of the report pergent saw, or nil. It
+	// is used when Out is not valid and opencode ran: its Out and State then
+	// replace the ones above, and the scan is partial.
+	Earlier *Snapshot
 }
 
 // UsageFrom makes the usage of a scan. s is the final or last polled stats
@@ -213,6 +220,11 @@ var defaultLimits = limits{envelope: MaxEnvelope, sarif: MaxSARIF, results: MaxR
 
 func build(in EndInput, lim limits) ([]byte, Envelope) {
 	m := in.Manifest
+	out, state := in.Out, in.State
+	earlier := in.Earlier != nil && !in.Out.Valid && in.Stop != StopSetup && in.Stop != StopSource
+	if earlier {
+		out, state = in.Earlier.Out, in.Earlier.State
+	}
 	// Every string of the envelope goes through redact.String once.
 	driver := sarif.Driver{Name: redact.String(m.Name), Version: redact.String(m.Commit)}
 	env := Envelope{
@@ -220,7 +232,7 @@ func build(in EndInput, lim limits) ([]byte, Envelope) {
 		Commit:   redact.String(in.Commit),
 		Skill:    SkillRef{Name: driver.Name, Commit: driver.Version},
 		Usage:    in.Usage,
-		Coverage: in.Out.Coverage,
+		Coverage: out.Coverage,
 		State:    map[string]string{},
 
 		Categories:      make([]string, len(in.Categories)),
@@ -236,7 +248,7 @@ func build(in EndInput, lim limits) ([]byte, Envelope) {
 		mu.Provider, mu.Model = redact.String(mu.Provider), redact.String(mu.Model)
 		env.Usage.Models[i] = mu
 	}
-	for k, v := range in.State {
+	for k, v := range state {
 		env.State[redact.String(k)] = redact.String(v)
 	}
 
@@ -272,6 +284,10 @@ func build(in EndInput, lim limits) ([]byte, Envelope) {
 		} else {
 			reasons = append(reasons, reasonModelFails+string(in.FailKind))
 		}
+	case StopRunning:
+		status = "partial"
+		reasons = append(reasons, reasonRunning)
+		useResults = in.Out.Valid
 	case StopNone:
 		if !in.Out.Valid {
 			status = "failed"
@@ -292,14 +308,23 @@ func build(in EndInput, lim limits) ([]byte, Envelope) {
 		reasons = append(reasons, reasonUnknownStop)
 	}
 
-	if in.FollowUp && useResults && status != "failed" {
+	// An update says only that the scan still runs.
+	if in.FollowUp && useResults && status != "failed" && in.Stop != StopRunning {
 		status = "partial"
 		reasons = append(reasons, reasonFollowUp)
 	}
 
+	// After the follow-up check: its reason is about the report at the end,
+	// which is not the one used here.
+	if earlier {
+		useResults = true
+		status = "partial"
+		reasons = append(reasons, reasonEarlier)
+	}
+
 	if useResults {
-		results = redactResults(in.Out.Results)
-		rules = redactRules(in.Out.Rules)
+		results = redactResults(out.Results)
+		rules = redactRules(out.Rules)
 		var cut bool
 		results, rules, cut = cutResults(results, driver, rules, lim)
 		if cut {
