@@ -119,6 +119,8 @@ type scanInputs struct {
 	keepProxy bool
 	token     string
 	target    result.Target
+	// updateURL is where the findings of the running scan go, "" for nowhere.
+	updateURL string
 	// $HOME and $XDG_CONFIG_HOME, where opencode finds its global config.
 	home, configHome string
 }
@@ -160,6 +162,7 @@ func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 
 	in.target = result.Target{Path: resultPath}
 	in.token = getenv("PERGENT_RESULT_TOKEN")
+	in.updateURL = getenv("PERGENT_SCAN_UPDATE_URL")
 	if resultURL != "" && in.token != "" {
 		in.target.URL, in.target.Token = resultURL, in.token
 	}
@@ -178,6 +181,8 @@ func parseScan(args []string, getenv func(string) string) (scanInputs, string) {
 		return usage("at least one of --result or --result-url is required")
 	case resultURL != "" && in.token == "":
 		return usage("--result-url requires PERGENT_RESULT_TOKEN")
+	case in.updateURL != "" && in.token == "":
+		return usage("PERGENT_SCAN_UPDATE_URL requires PERGENT_RESULT_TOKEN")
 	case in.repoPath == "":
 		return usage("--repo-path is required")
 	case in.head != "" && !commitSHA.MatchString(in.head):
@@ -236,6 +241,8 @@ type scanner struct {
 	manifest scan.Manifest
 	// continueIgnored is "" or why the prior's continue key was not used.
 	continueIgnored string
+	// updates sends the findings while opencode runs, nil when it is off.
+	updates *scanUpdater
 
 	deliverCtx   context.Context
 	stopDelivery context.CancelFunc
@@ -475,7 +482,17 @@ func (s *scanner) scan(ctx context.Context) int {
 	}
 	defer cleanup()
 
-	exclude := []string{"PERGENT_RESULT_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN"}
+	if in.updateURL != "" && m.Output.Format == scan.FormatCloudflare {
+		base := scan.EndInput{Commit: s.commit, Manifest: m, Categories: in.categories, ContinueIgnored: s.continueIgnored}
+		if in.compaction {
+			// The session is read only at the end.
+			base.Compaction = &runner.Compaction{Unread: true}
+		}
+		s.updates = newScanUpdater(ctx, s.logger, result.Target{URL: in.updateURL, Token: in.token}, base, schema, outDir)
+		defer s.updates.stop()
+	}
+
+	exclude := []string{"PERGENT_RESULT_TOKEN", "PERGENT_SCAN_UPDATE_URL", "GITHUB_TOKEN", "GITLAB_TOKEN"}
 	if !in.keepProxy {
 		exclude = append(exclude, runner.ProxyEnvNames...)
 	}
@@ -498,6 +515,8 @@ func (s *scanner) scan(ctx context.Context) int {
 	stop, kind := scanStop(res, u.budgetHit)
 	ended := res // the run whose cause the envelope reads
 	fres, fu, asked := s.followUp(ctx, m, opts, res, u, outDir, start)
+	// Before the last reads, so an update never delays the final result.
+	earlier := s.updates.stop()
 	if asked {
 		u = fu
 		switch fstop, fkind := scanStop(fres, fu.budgetHit); {
@@ -536,6 +555,7 @@ func (s *scanner) scan(ctx context.Context) int {
 		FollowUp:      asked,
 		Manifest:      m,
 		Categories:    in.categories, ContinueIgnored: s.continueIgnored,
+		Earlier: earlier,
 	})
 	s.logger.Printf("scan: %s: %s; usage from %s, %d results", env.Status, env.Reason, env.Usage.Source, len(env.SARIF.Runs[0].Results))
 	if !s.send(body) {
@@ -804,10 +824,10 @@ type runUsage struct {
 	budgetHit bool
 }
 
-// run runs opencode once and reads the usage on every tick, one read at a
-// time. Past the token budget, counted with the earlier runs in u, it stops
-// the run with budgetReason. It returns the run's result and u with this
-// run added.
+// run runs opencode once. On every tick it checks for an update to send and
+// reads the usage, one of each at a time. Past the token budget, counted with
+// the earlier runs in u, it stops the run with budgetReason, and no later
+// tick does anything. It returns the run's result and u with this run added.
 func (s *scanner) run(ctx context.Context, opts runner.Options, dataDir string, u runUsage) (runner.RunResult, runUsage) {
 	var mu sync.Mutex
 	base, stream := u.stream, u.stream
@@ -833,7 +853,11 @@ func (s *scanner) run(ctx context.Context, opts runner.Options, dataDir string, 
 			u.stream = streamNow()
 			return res, u
 		case <-s.d.Tick:
-			if u.pending != nil || u.budgetHit {
+			if u.budgetHit {
+				continue
+			}
+			s.updates.tick(scan.UsageFrom(u.last, "stats_poll", streamNow()))
+			if u.pending != nil {
 				continue // reads never overlap
 			}
 			u.pending = s.readStats(ctx, statsCallTimeout, dataDir)

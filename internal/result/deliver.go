@@ -147,36 +147,50 @@ func postResult(ctx context.Context, data []byte, t Target, short bool) error {
 	}
 }
 
+// errInvalidURL is Post's error for a URL no request can be made for.
+var errInvalidURL = errors.New("invalid result URL")
+
 // postOnce makes one request. retry reports whether a failure is transient.
 func postOnce(ctx context.Context, data []byte, t Target) (retry bool, err error) {
+	code, err := Post(ctx, data, t)
+	switch {
+	case err == nil:
+		return false, nil
+	case code == http.StatusConflict:
+		// The endpoint already has this result; that is delivered.
+		return false, nil
+	case errors.Is(err, errInvalidURL):
+		return false, err
+	default:
+		return code == 0 || code == http.StatusTooManyRequests || code >= 500, err
+	}
+}
+
+// Post makes one request: no retry, no redirect, at most requestTimeout. code
+// is 0 when there was no answer. Any answer but a 2xx is an error. The error
+// never holds the URL or the token.
+func Post(ctx context.Context, data []byte, t Target) (code int, err error) {
 	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, t.URL, bytes.NewReader(data))
 	if err != nil {
-		return false, errors.New("invalid result URL")
+		return 0, errInvalidURL
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+t.Token)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return true, fmt.Errorf("request failed: %s", scrub(err, t.Token))
+		return 0, fmt.Errorf("request failed: %s", scrub(err, t.Token))
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
-	switch code := resp.StatusCode; {
-	case code >= 200 && code < 300:
-		return false, nil
-	case code == http.StatusConflict:
-		// The endpoint already has this result; that is delivered.
-		return false, nil
-	case code == http.StatusTooManyRequests || code >= 500:
-		return true, fmt.Errorf("server replied %d", code)
-	default:
-		return false, fmt.Errorf("server replied %d", code)
+	if code = resp.StatusCode; code < 200 || code >= 300 {
+		return code, fmt.Errorf("server replied %d", code)
 	}
+	return code, nil
 }
 
 // scrub returns the error text without the request URL and without the token.
