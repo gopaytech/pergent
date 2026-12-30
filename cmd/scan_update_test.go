@@ -31,10 +31,12 @@ const (
 )
 
 // updateServer records the updates and answers them from a list, repeating
-// the last answer. With hold it answers nothing until the client goes away.
+// the last answer. With hold it answers nothing until release or until the
+// client goes away.
 type updateServer struct {
 	*httptest.Server
-	hold    bool
+	held    chan struct{}
+	release func()
 	answers []int
 
 	mu     sync.Mutex
@@ -44,8 +46,11 @@ type updateServer struct {
 
 func newUpdateServer(t *testing.T, hold bool, answers ...int) *updateServer {
 	t.Helper()
-	s := &updateServer{hold: hold, answers: answers}
-	release := make(chan struct{})
+	s := &updateServer{held: make(chan struct{}), answers: answers}
+	s.release = sync.OnceFunc(func() { close(s.held) })
+	if !hold {
+		s.release()
+	}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		s.mu.Lock()
@@ -53,17 +58,15 @@ func newUpdateServer(t *testing.T, hold bool, answers ...int) *updateServer {
 		s.bodies = append(s.bodies, body)
 		s.auth = append(s.auth, r.Header.Get("Authorization"))
 		s.mu.Unlock()
-		if s.hold {
-			select {
-			case <-r.Context().Done():
-			case <-release:
-			}
+		select {
+		case <-r.Context().Done():
 			return
+		case <-s.held:
 		}
 		w.WriteHeader(s.answers[min(n, len(s.answers)-1)])
 	}))
 	t.Cleanup(func() {
-		close(release)
+		s.release()
 		s.Close()
 	})
 	return s
@@ -114,10 +117,30 @@ func putFindings(t *testing.T, dir, data string) {
 	}
 }
 
+// lockedBuffer is a log a test can read while the scan still writes it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // liveScan is a runScan call whose opencode runs until the test ends it, so
 // the test writes the files and sends the ticks.
 type liveScan struct {
 	*scanTest
+	// stderr replaces scanTest's.
+	stderr lockedBuffer
 	t      *testing.T
 	head   string
 	out    string // the output folder, set once opencode runs
@@ -162,7 +185,9 @@ func startScan(t *testing.T, url string, f *fakeScan, args ...string) *liveScan 
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		l.exit <- runScan(ctx, args, l.deps(run, stats))
+		d := l.deps(run, stats)
+		d.Stderr = &l.stderr
+		l.exit <- runScan(ctx, args, d)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -199,9 +224,21 @@ func (l *liveScan) tickUntil(what string, ok func() bool) {
 	}
 }
 
+// waitPosts sends ticks until the server has n posts. The scan may not have
+// the answer of the last one yet: waitLog waits for that.
 func (l *liveScan) waitPosts(s *updateServer, n int) {
 	l.t.Helper()
 	l.tickUntil("a post", func() bool { return s.posts() >= n })
+}
+
+// waitLog waits until the scan logged line.
+func (l *liveScan) waitLog(line string) {
+	l.t.Helper()
+	for deadline := time.Now().Add(updateWait); !strings.Contains(l.stderr.String(), line+"\n"); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			l.t.Fatalf("waited %s for the log line %q", updateWait, line)
+		}
+	}
 }
 
 // waitStats sends ticks until the scan has the answer of a stats read that
@@ -248,13 +285,19 @@ func updateLines(logs string) []string {
 
 func TestScanUpdateSent(t *testing.T) {
 	scanEnv(t, nil)
-	srv := newUpdateServer(t, false, 204)
+	srv := newUpdateServer(t, true, 204)
 	l := startScan(t, srv.URL, nil)
-	l.waitStats()
 	copyFile(t, filepath.Join(scanFixtures, "coverage-ledger.json"), filepath.Join(l.out, "coverage-ledger.json"))
 	copyFile(t, filepath.Join(scanFixtures, "run-metadata.json"), filepath.Join(l.out, "run-metadata.json"))
 	putFindings(t, l.out, findings(t, 2))
 	l.waitPosts(srv, 1)
+	// While the first post is held no other check starts. So every later
+	// check has the usage of these reads.
+	l.waitStats()
+	l.tokens.Store(90)
+	l.waitStats()
+	srv.release()
+	l.waitLog("scan: sent an update with 2 findings")
 	for range 3 {
 		l.sendTick()
 	}
@@ -269,19 +312,22 @@ func TestScanUpdateSent(t *testing.T) {
 	if env.Status != "partial" || env.Reason != "the scan is still running" || resultsOf(env) != 2 || env.Commit != l.head {
 		t.Errorf("update: status %q reason %q, %d results, commit %q", env.Status, env.Reason, resultsOf(env), env.Commit)
 	}
-	if env.Usage.Source != "stats_poll" || env.Usage.Tokens.Input != 70 || env.Usage.Subagents != 2 {
-		t.Errorf("usage %+v, want the last stats read", env.Usage)
+	if env.Usage.Source != "stream" {
+		t.Errorf("usage %+v, want the stream's: no stats were read before the first tick", env.Usage)
 	}
 	if len(env.State) != 2 || env.State["findings.json"] == "" || env.State["coverage-ledger.json"] == "" {
 		t.Errorf("state %v, want both state files", env.State)
 	}
 
-	l.tokens.Store(90)
-	l.waitStats()
 	putFindings(t, l.out, findings(t, 1))
 	l.waitPosts(srv, 2)
-	if env := srv.update(t, 1); resultsOf(env) != 1 || env.Usage.Tokens.Input != 90 {
-		t.Errorf("second update: %d results, usage %+v; want 1 and the new stats", resultsOf(env), env.Usage)
+	l.waitLog("scan: sent an update with 1 findings")
+	env = srv.update(t, 1)
+	if resultsOf(env) != 1 {
+		t.Errorf("second update: %d results, want 1", resultsOf(env))
+	}
+	if env.Usage.Source != "stats_poll" || env.Usage.Tokens.Input != 90 || env.Usage.Subagents != 2 {
+		t.Errorf("second update: usage %+v, want the last stats read", env.Usage)
 	}
 
 	if env := l.finish(); env.Status != "complete" || env.Reason != "" || resultsOf(env) != 1 {
@@ -534,7 +580,7 @@ func TestScanUpdateStop(t *testing.T) {
 		}
 	})
 	t.Run("a post under way", func(t *testing.T) {
-		srv := newUpdateServer(t, true)
+		srv := newUpdateServer(t, true, 204)
 		u := newUpdateTest(t, srv.URL)
 		putFindings(t, u.dir, findings(t, 2))
 		u.tick(scan.Usage{})
@@ -554,7 +600,7 @@ func TestScanUpdateStop(t *testing.T) {
 
 func TestScanUpdateDoesNotBlock(t *testing.T) {
 	scanEnv(t, nil)
-	srv := newUpdateServer(t, true)
+	srv := newUpdateServer(t, true, 204)
 	l := startScan(t, srv.URL, nil)
 	copyFile(t, filepath.Join(scanFixtures, "run-metadata.json"), filepath.Join(l.out, "run-metadata.json"))
 	putFindings(t, l.out, findings(t, 2))
@@ -580,7 +626,11 @@ func TestScanUpdateBrokenAtTheEnd(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		answer int
-	}{{"sent", 204}, {"refused with 404", 404}} {
+		log    string
+	}{
+		{"sent", 204, "scan: sent an update with 2 findings"},
+		{"refused with 404", 404, "scan: no more updates: the server replied 404"},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			scanEnv(t, nil)
 			srv := newUpdateServer(t, false, c.answer)
@@ -588,6 +638,7 @@ func TestScanUpdateBrokenAtTheEnd(t *testing.T) {
 			all := findings(t, 2)
 			putFindings(t, l.out, all)
 			l.waitPosts(srv, 1)
+			l.waitLog(c.log)
 			putFindings(t, l.out, all[:len(all)/2])
 			env := l.finish()
 			const reason = "findings.json did not pass the skill's schema check; the findings are from an earlier update"
@@ -663,7 +714,7 @@ func TestScanUpdateEnv(t *testing.T) {
 
 func TestScanUpdateSignal(t *testing.T) {
 	scanEnv(t, nil)
-	srv := newUpdateServer(t, true)
+	srv := newUpdateServer(t, true, 204)
 	l := startScan(t, srv.URL, nil)
 	putFindings(t, l.out, findings(t, 2))
 	l.waitPosts(srv, 1)
@@ -705,7 +756,13 @@ func TestScanUpdateNotPastBudget(t *testing.T) {
 	u := newUpdateTest(t, srv.URL)
 	tick, stopped := make(chan time.Time), make(chan struct{})
 	s := &scanner{logger: log.New(io.Discard, "", 0), in: scanInputs{budget: 50}, updates: u.scanUpdater}
-	s.d = scanDeps{Tick: tick, Stats: fixedStats(70), Run: func(ctx context.Context, _ runner.Options) runner.RunResult {
+	stats := func(ctx context.Context, dir string) (runner.Stats, error) {
+		// The check of the tick before the budget ends first, so it does not
+		// see the file that Run writes.
+		<-u.checking
+		return fixedStats(70)(ctx, dir)
+	}
+	s.d = scanDeps{Tick: tick, Stats: stats, Run: func(ctx context.Context, _ runner.Options) runner.RunResult {
 		<-ctx.Done()
 		close(stopped)
 		putFindings(t, u.dir, findings(t, 2))
