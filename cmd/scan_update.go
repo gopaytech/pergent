@@ -112,6 +112,10 @@ func (u *scanUpdater) check(usage scan.Usage) {
 	if !valid || u.read == u.done || u.off {
 		return
 	}
+	// An ended scan sends nothing, so do not build the envelope. stop waits here.
+	if u.ctx.Err() != nil {
+		return
+	}
 	u.post(usage)
 }
 

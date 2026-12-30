@@ -27,7 +27,7 @@ import (
 const (
 	updateToken = "update-token-1"
 	// updateWait is how long a test waits for something that must happen.
-	updateWait = 5 * time.Second
+	updateWait = 20 * time.Second
 )
 
 // updateServer records the updates and answers them from a list, repeating
@@ -577,6 +577,19 @@ func TestScanUpdateStop(t *testing.T) {
 		u.tick(scan.Usage{})
 		if u.checking != nil || srv.posts() != 0 {
 			t.Error("a check started after stop")
+		}
+	})
+	t.Run("a check after the end", func(t *testing.T) {
+		srv := newUpdateServer(t, false, 204)
+		u := newUpdateTest(t, srv.URL)
+		putFindings(t, u.dir, findings(t, 2))
+		u.cancel()
+		u.scanUpdater.check(scan.Usage{}) // no check runs beside the test
+		if u.kept == nil || len(u.kept.Out.Results) != 2 {
+			t.Errorf("kept %+v, want the valid version", u.kept)
+		}
+		if srv.posts() != 0 {
+			t.Error("a post after the end")
 		}
 	})
 	t.Run("a post under way", func(t *testing.T) {

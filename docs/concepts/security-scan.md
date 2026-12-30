@@ -265,7 +265,7 @@ An update is one POST with a limit of 30 seconds. It has no retry of its own. Th
 
 An update is the same [envelope](#the-envelope) as the final result, with the same redaction and size limits. Its `status` is `partial` and its `reason` starts with `the scan is still running`. When the SARIF was cut, `; the SARIF was cut to fit the size limit` comes after it. The update holds the findings, the coverage, the state files and the tokens used so far. With `--compaction` on, `compaction` is `{"count": 0, "unread": true}`, because pergent reads the session only at the end.
 
-An update never changes the exit code or how the final result is delivered. When opencode ends, pergent stops an update that is under way, so the final result does not wait for it.
+An update never changes the exit code or how the final result is delivered. When opencode ends, pergent cancels a post that is under way, and waits only for a read of the file that has started.
 
 **Only a `cloudflare-findings` skill sends updates.** Such a skill marks its run complete in `run-metadata.json`, so an early file alone never makes a scan `complete`. A `sarif` skill has no such mark, and pergent takes any valid file as a complete run. An early file could then make a scan that stopped too soon look complete.
 

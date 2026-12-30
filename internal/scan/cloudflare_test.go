@@ -3,10 +3,13 @@ package scan
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gopaytech/pergent/internal/jsonschema"
 	"github.com/gopaytech/pergent/internal/sarif"
@@ -172,6 +175,84 @@ func TestConvertRepeatedFingerprint(t *testing.T) {
 	}
 	if c.Results[0].Level != "error" || c.Results[0].Locations[0].PhysicalLocation.ArtifactLocation.URI != "a.go" {
 		t.Errorf("kept the wrong record: %+v", c.Results[0])
+	}
+}
+
+// The first unit by coverage_id that has a class and lists the fingerprint
+// gives the rule of a result.
+func TestConvertRuleChoice(t *testing.T) {
+	t.Parallel()
+	tests := []struct{ name, ledger, want string }{
+		{"two units with the fingerprint", `[
+			{"coverage_id":"c2","attack_class":"second","result_fingerprints":["fp1"]},
+			{"coverage_id":"c1","attack_class":"first","result_fingerprints":["fp1"]}]`, "first"},
+		{"same coverage_id", `[
+			{"coverage_id":"c1","attack_class":"first","result_fingerprints":["fp1"]},
+			{"coverage_id":"c1","attack_class":"second","result_fingerprints":["fp1"]}]`, "first"},
+		{"a unit with no class comes first", `[
+			{"coverage_id":"c1","attack_class":"","result_fingerprints":["fp1"]},
+			{"coverage_id":"c2","attack_class":"second","result_fingerprints":["fp1"]}]`, "second"},
+		{"only a unit with no class", `[
+			{"coverage_id":"c1","attack_class":"","result_fingerprints":["fp1"]}]`, "security-audit"},
+		{"no match", `[
+			{"coverage_id":"c1","attack_class":"first","result_fingerprints":["other"]}]`, "security-audit"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := copyFixtures(t, "report-schema.json")
+			writeFindings(t, dir, oneConfirmed("fp1", `"a.go"`, "high"))
+			if err := os.WriteFile(filepath.Join(dir, ledgerFile), []byte(tt.ledger), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c := Convert(cfManifest(), schemaOf(t, dir), dir)
+			if !c.Valid || len(c.Results) != 1 {
+				t.Fatalf("valid=%v problem=%q results=%d", c.Valid, c.Problem, len(c.Results))
+			}
+			if got := c.Results[0].RuleID; got != tt.want {
+				t.Errorf("ruleId = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// A large ledger and many records must not cost records times fingerprints:
+// a conversion runs during a scan and again at its end.
+func TestConvertLargeLedger(t *testing.T) {
+	const fingerprints, records = 500_000, 17_000
+	dir := copyFixtures(t, "report-schema.json")
+	list := make([]string, fingerprints)
+	for i := range list {
+		list[i] = fmt.Sprintf("f%06d", i)
+	}
+	ledger, err := json.Marshal([]cfUnit{{CoverageID: "c1", AttackClass: "Injection", ResultFingerprints: list}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ledgerFile), ledger, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The records have the last fingerprints of the list.
+	found := make([]string, records)
+	for i, fp := range list[fingerprints-records:] {
+		one := oneConfirmed(fp, `"a.go"`, "high")
+		found[i] = one[1 : len(one)-1]
+	}
+	writeFindings(t, dir, "["+strings.Join(found, ",")+"]")
+	schema := schemaOf(t, dir)
+
+	start := time.Now()
+	c := Convert(cfManifest(), schema, dir)
+	// Far above what one map needs, far below what a walk for each record needs.
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("the conversion took %s", d)
+	}
+	if !c.Valid || len(c.Results) != records {
+		t.Fatalf("valid=%v problem=%q results=%d", c.Valid, c.Problem, len(c.Results))
+	}
+	for _, r := range c.Results {
+		if r.RuleID != "Injection" {
+			t.Fatalf("ruleId = %q, want Injection", r.RuleID)
+		}
 	}
 }
 
