@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -280,6 +281,69 @@ func TestDeliver_TokenNeverInError(t *testing.T) {
 	err = Deliver(context.Background(), []byte("{}"), Target{URL: url + "/?k=" + token, Token: token}, io.Discard, false)
 	if err == nil || strings.Contains(err.Error(), token) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPost(t *testing.T) {
+	const token = "super-secret-token"
+	post := func(t *testing.T, url string) (int, error) {
+		t.Helper()
+		code, err := Post(context.Background(), []byte("{}"), Target{URL: url, Token: token})
+		if err != nil && (strings.Contains(err.Error(), token) || strings.Contains(err.Error(), url)) {
+			t.Errorf("err = %v, holds the token or the URL", err)
+		}
+		return code, err
+	}
+
+	for _, c := range []struct {
+		code    int
+		wantErr string
+	}{
+		{204, ""},
+		{503, "server replied 503"},
+		{409, "server replied 409"}, // only Deliver counts it as delivered
+	} {
+		t.Run(strconv.Itoa(c.code), func(t *testing.T) {
+			srv, n := statusServer(t, c.code)
+			code, err := post(t, srv.URL)
+			if code != c.code || (err == nil) != (c.wantErr == "") || (err != nil && err.Error() != c.wantErr) {
+				t.Errorf("Post = %d, %v; want %d, %q", code, err, c.code, c.wantErr)
+			}
+			if got := atomic.LoadInt32(n); got != 1 {
+				t.Errorf("requests = %d, want 1", got)
+			}
+		})
+	}
+	t.Run("302 is not followed", func(t *testing.T) {
+		to, followed := statusServer(t, 200)
+		srv := httptest.NewServer(http.RedirectHandler(to.URL, http.StatusFound))
+		t.Cleanup(srv.Close)
+		if code, err := post(t, srv.URL); code != http.StatusFound || err == nil {
+			t.Errorf("Post = %d, %v; want 302 and an error", code, err)
+		}
+		if got := atomic.LoadInt32(followed); got != 0 {
+			t.Errorf("the redirect was followed %d times", got)
+		}
+	})
+	t.Run("no answer", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		srv.Close()
+		if code, err := post(t, srv.URL+"/?k="+token); code != 0 || err == nil {
+			t.Errorf("Post = %d, %v; want 0 and an error", code, err)
+		}
+	})
+	t.Run("a URL it cannot use", func(t *testing.T) {
+		if code, err := post(t, "://"+token); code != 0 || err == nil {
+			t.Errorf("Post = %d, %v; want 0 and an error", code, err)
+		}
+	})
+}
+
+// A URL no request can be made for is not a transient failure.
+func TestDeliver_NoRetryOnInvalidURL(t *testing.T) {
+	retry, err := postOnce(context.Background(), []byte("{}"), Target{URL: "://x", Token: "tok"})
+	if retry || err == nil || err.Error() != "invalid result URL" {
+		t.Errorf("postOnce = %v, %v; want no retry and invalid result URL", retry, err)
 	}
 }
 

@@ -43,7 +43,9 @@ func TestParseManifestRepoFile(t *testing.T) {
 		Steps:  Steps{Main: 600, Subagent: 100},
 		Task: "Full audit mode. Skill directory: {skill}. Target: {target}. " +
 			"Source commit: {commit}. Output directory: {output}. Prior run: {prior}. Do not ask questions. " +
-			"No OS sandbox is available: do not build, test or run the target's code.",
+			"No OS sandbox is available: do not build, test or run the target's code. " +
+			"You may write findings.json before the audit is done and update it as often as you want: " +
+			"each valid version is reported right away. An early version does not end the audit.",
 		Output: ManifestOutput{Path: "findings.json", Format: FormatCloudflare},
 		State:  []string{"findings.json", "coverage-ledger.json"},
 	}

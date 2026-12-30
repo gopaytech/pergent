@@ -206,6 +206,7 @@ func convertCloudflare(m Manifest, schema *jsonschema.Schema, outDir string) Con
 	out := Converted{Valid: true, Coverage: coverage, Results: []sarif.Result{}}
 	out.RunStatus, out.IncompleteReason = readRunStatus(outDir)
 
+	rules := ruleIndex(units)
 	seen := map[string]bool{}
 	ruleSeen := map[string]bool{}
 	for _, r := range records {
@@ -216,7 +217,10 @@ func convertCloudflare(m Manifest, schema *jsonschema.Schema, outDir string) Con
 			continue // keep the first record of a fingerprint
 		}
 		seen[r.Fingerprint] = true
-		ruleID := ruleFor(units, r.Fingerprint)
+		ruleID, ok := rules[r.Fingerprint]
+		if !ok {
+			ruleID = defaultRuleID
+		}
 		if !ruleSeen[ruleID] {
 			ruleSeen[ruleID] = true
 			out.Rules = append(out.Rules, sarif.Rule{ID: ruleID, Properties: &sarif.RuleProperties{Tags: []string{"security", ruleID}}})
@@ -317,19 +321,22 @@ func safePath(p string) bool {
 		!strings.Contains(p, `\`) && !strings.ContainsRune(p, 0)
 }
 
-// ruleFor returns the attack class of the first unit (by coverage_id) that lists the fingerprint.
-func ruleFor(units []cfUnit, fp string) string {
+// ruleIndex maps each fingerprint of the ledger to the attack class of the
+// first unit (by coverage_id) that has a class and lists it. It is built once:
+// a walk of the ledger for each record takes too long with large files.
+func ruleIndex(units []cfUnit) map[string]string {
+	rules := map[string]string{}
 	for _, u := range units {
 		if u.AttackClass == "" {
 			continue
 		}
 		for _, f := range u.ResultFingerprints {
-			if f == fp {
-				return u.AttackClass
+			if _, ok := rules[f]; !ok {
+				rules[f] = u.AttackClass
 			}
 		}
 	}
-	return defaultRuleID
+	return rules
 }
 
 // readLedger reads the coverage ledger. A missing or bad ledger gives no units and a zero Coverage.

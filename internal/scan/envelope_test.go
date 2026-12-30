@@ -69,7 +69,7 @@ func TestBuildStatusTable(t *testing.T) {
 		{"complete", EndInput{Out: validOut()}, "complete", "", 1},
 		{"source nil", EndInput{Stop: StopSource}, "failed", "the source could not be downloaded", 0},
 		// A Stop value no case knows fails closed, never complete.
-		{"unknown stop", EndInput{Stop: StopSource + 1, Out: validOut()}, "failed", "the scan ended for a reason pergent does not know", 0},
+		{"unknown stop", EndInput{Stop: StopRunning + 1, Out: validOut()}, "failed", "the scan ended for a reason pergent does not know", 0},
 		{"negative stop", EndInput{Stop: -1, Out: validOut()}, "failed", "the scan ended for a reason pergent does not know", 0},
 	}
 	for _, c := range cases {
@@ -454,5 +454,76 @@ func TestBuildCompaction(t *testing.T) {
 		if env.Status != "complete" {
 			t.Errorf("%s: status = %s, want complete", tt.name, env.Status)
 		}
+	}
+}
+
+func TestBuildRunning(t *testing.T) {
+	t.Parallel()
+	incomplete := validOut()
+	incomplete.RunStatus = "incomplete"
+	for _, c := range []struct {
+		name     string
+		out      Converted
+		followUp bool
+	}{
+		{"marked complete", validOut(), false},
+		{"not marked complete", incomplete, false},
+		{"after a follow-up", validOut(), true},
+	} {
+		_, env := Build(EndInput{Stop: StopRunning, Manifest: envManifest(), Commit: "abc", Out: c.out, FollowUp: c.followUp})
+		if env.Status != "partial" || env.Reason != "the scan is still running" {
+			t.Errorf("%s: got %q / %q", c.name, env.Status, env.Reason)
+		}
+		if got := len(env.SARIF.Runs[0].Results); got != 1 {
+			t.Errorf("%s: results = %d, want 1", c.name, got)
+		}
+	}
+}
+
+func TestBuildEarlier(t *testing.T) {
+	t.Parallel()
+	missing := Converted{Problem: "findings.json is missing", Coverage: Coverage{Planned: 3}}
+	schema := Converted{Problem: "findings.json did not pass the skill's schema check", Coverage: Coverage{Planned: 3}}
+	const from = "; the findings are from an earlier update"
+	cases := []struct {
+		name        string
+		in          EndInput
+		status, why string
+		used        bool // the earlier version is in the envelope
+	}{
+		{"missing", EndInput{Out: missing}, "partial", "findings.json is missing" + from, true},
+		{"bad schema", EndInput{Out: schema}, "partial", "findings.json did not pass the skill's schema check" + from, true},
+		{"follow-up", EndInput{Out: missing, FollowUp: true}, "partial", "findings.json is missing" + from, true},
+		{"failed", EndInput{Stop: StopFailed, FailKind: runner.CauseOpencodeError, Out: missing}, "partial", "the model run failed: opencode_error" + from, true},
+		{"signal", EndInput{Stop: StopSignal, Out: missing}, "partial", "cancelled" + from, true},
+		{"valid at the end", EndInput{Out: validOut()}, "complete", "", false},
+		{"setup", EndInput{Stop: StopSetup, SetupCause: "no model", Out: missing}, "failed", "the scan could not start: no model", false},
+		{"source", EndInput{Stop: StopSource, Out: missing}, "failed", "the source could not be downloaded", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			earlier := Snapshot{Out: validOut(), State: map[string]string{"findings.json": "earlier"}}
+			c.in.Earlier = &earlier
+			c.in.State = map[string]string{"findings.json": "end"}
+			c.in.Manifest, c.in.Commit = envManifest(), "abc"
+			_, env := Build(c.in)
+			if env.Status != c.status || env.Reason != c.why {
+				t.Fatalf("got %q / %q, want %q / %q", env.Status, env.Reason, c.status, c.why)
+			}
+			wantResults, wantCoverage, wantState := 0, c.in.Out.Coverage, "end"
+			switch {
+			case c.used:
+				wantResults, wantCoverage, wantState = 1, Coverage{Done: 2, Planned: 2}, "earlier"
+			case c.in.Out.Valid:
+				wantResults = 1
+			}
+			if got := len(env.SARIF.Runs[0].Results); got != wantResults {
+				t.Errorf("results = %d, want %d", got, wantResults)
+			}
+			if env.Coverage != wantCoverage || env.State["findings.json"] != wantState {
+				t.Errorf("coverage %+v, state %v, want %+v and %q", env.Coverage, env.State, wantCoverage, wantState)
+			}
+		})
 	}
 }

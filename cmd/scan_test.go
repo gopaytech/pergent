@@ -71,7 +71,7 @@ func scanEnv(t *testing.T, extra map[string]string) {
 		"PERGENT_TOKEN_BUDGET": "", "PERGENT_SCAN_KEEP_PROXY": "", "PERGENT_RESULT_TOKEN": "",
 		"PERGENT_SCAN_SOURCE_URL": "", "PERGENT_SCAN_PRIOR": "", "PERGENT_OPENCODE_ENV": "",
 		"PERGENT_CONTEXT_LIMIT": "", "PERGENT_OUTPUT_LIMIT": "", "PERGENT_SCAN_CATEGORIES": "",
-		"PERGENT_COMPACTION": "",
+		"PERGENT_COMPACTION": "", "PERGENT_SCAN_UPDATE_URL": "",
 	}
 	for k, v := range extra {
 		env[k] = v
@@ -145,18 +145,23 @@ func (f *fakeScan) run(t *testing.T) func(context.Context, runner.Options) runne
 		}
 		if f.block {
 			<-ctx.Done()
-			reason := "the review was cancelled"
-			var sr interface{ StopReason() string }
-			if errors.As(context.Cause(ctx), &sr) {
-				reason = sr.StopReason()
-			}
-			return runner.RunResult{Status: runner.StatusFailed, Cause: &runner.Cause{Kind: runner.CauseCancelled, StopReason: reason}}
+			return stoppedRun(ctx)
 		}
 		if f.result != nil {
 			return *f.result
 		}
 		return runner.RunResult{Status: runner.StatusCompleted, Output: "done", SessionID: f.sessionID, Steps: make([]runner.StepUsage, f.steps)}
 	}
+}
+
+// stoppedRun is the result of a run whose context ended.
+func stoppedRun(ctx context.Context) runner.RunResult {
+	reason := "the review was cancelled"
+	var sr interface{ StopReason() string }
+	if errors.As(context.Cause(ctx), &sr) {
+		reason = sr.StopReason()
+	}
+	return runner.RunResult{Status: runner.StatusFailed, Cause: &runner.Cause{Kind: runner.CauseCancelled, StopReason: reason}}
 }
 
 var allFixtures = []string{"findings.json", "coverage-ledger.json", "run-metadata.json"}
