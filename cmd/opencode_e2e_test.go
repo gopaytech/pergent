@@ -1361,3 +1361,109 @@ func TestOpencodeE2E_ScanFollowUpContinuesSession(t *testing.T) {
 		t.Errorf("a follow-up with no session to continue = %v, %+v; want a wrong_session failure", got.Status, got.Cause)
 	}
 }
+
+// The model writes findings.json early and again later, and goes on with the
+// audit: each version is sent while opencode runs, and the scan is complete at
+// the end. The fake writes the next version only after the server has the
+// earlier one.
+func TestOpencodeE2E_ScanSendsUpdates(t *testing.T) {
+	requireOpencode(t)
+	const (
+		postWait = 20 * time.Second
+		scanWait = 2 * time.Minute
+	)
+	srv := newUpdateServer(t, false, 204)
+	scanEnv(t, map[string]string{"PERGENT_RESULT_TOKEN": updateToken, "PERGENT_SCAN_UPDATE_URL": srv.URL})
+	m := newFakeModel(t, nil, "")
+	useFakeModel(t, m)
+
+	fixture := func(name string) string {
+		data, err := os.ReadFile(filepath.Join(scanFixtures, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	one, two := findings(t, 1), fixture("findings.json")
+	ledger, metadata := fixture("coverage-ledger.json"), fixture("run-metadata.json")
+
+	// turn waits for the given number of updates, then writes the files, as
+	// name and text pairs. It runs in the fake's handler, so it never calls
+	// t.Fatal: with no calls the model just ends its turn.
+	turn := func(updates int, files ...string) func(fakeRequest) []fakeCall {
+		return func(r fakeRequest) []fakeCall {
+			for deadline := time.Now().Add(postWait); srv.posts() < updates; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Errorf("turn %d: waited %s for update %d, the server has %d", r.Turn, postWait, updates, srv.posts())
+					return nil
+				}
+			}
+			out := outputRe.FindStringSubmatch(r.Raw)
+			if out == nil {
+				t.Errorf("turn %d: the request names no output directory", r.Turn)
+				return nil
+			}
+			var calls []fakeCall
+			for i := 0; i < len(files); i += 2 {
+				path := filepath.Join(out[1], files[i])
+				calls = append(calls, fakeCall{Name: "write", Args: map[string]any{"filePath": path, "path": path, "content": files[i+1]}})
+			}
+			return calls
+		}
+	}
+	asked := make(chan struct{})
+	ask := sync.OnceFunc(func() { close(asked) })
+	first := turn(0, "findings.json", one)
+	m.next = map[int]func(fakeRequest) []fakeCall{
+		0: func(r fakeRequest) []fakeCall { ask(); return first(r) },
+		1: turn(1, "findings.json", two),
+		2: turn(2, "coverage-ledger.json", ledger, "run-metadata.json", metadata),
+	}
+
+	repo, _ := scanClone(t, nil)
+	out := resultFile(t)
+	st := newScanTest()
+	// A real scan first reads the stats after 30 seconds. A read while opencode
+	// still makes its database can make opencode exit, so with these fast ticks
+	// the first read waits for the model's first turn.
+	stats := func(ctx context.Context, dataDir string) (runner.Stats, error) {
+		select {
+		case <-asked:
+			return runner.ReadStats(ctx, dataDir)
+		case <-ctx.Done():
+			return runner.Stats{}, ctx.Err()
+		}
+	}
+	d := st.deps(nil, stats)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	d.Tick = ticker.C
+	ctx, cancel := context.WithTimeout(context.Background(), scanWait)
+	defer cancel()
+	code := runScan(ctx, []string{"--repo-path", repo, "--skill", scanSkillDir(t), "--result", out}, d)
+	if ctx.Err() != nil {
+		t.Fatalf("the scan did not end within %s; stderr:\n%s", scanWait, st.stderr.String())
+	}
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr:\n%s", code, st.stderr.String())
+	}
+
+	if n := srv.posts(); n != 2 {
+		t.Fatalf("%d updates, want 2; tool results %q; stderr:\n%s", n, allResults(m), st.stderr.String())
+	}
+	for i, want := range []int{1, 2} {
+		env := srv.update(t, i)
+		if env.Status != "partial" || env.Reason != "the scan is still running" || resultsOf(env) != want {
+			t.Errorf("update %d: status %q reason %q, %d results; want partial, still running, %d", i+1, env.Status, env.Reason, resultsOf(env), want)
+		}
+	}
+	env := readEnvelope(t, out)
+	if env.Status != "complete" || env.Reason != "" || resultsOf(env) != 2 {
+		t.Errorf("final: status %q reason %q, %d results; want complete, 2", env.Status, env.Reason, resultsOf(env))
+	}
+	// 3 turns that write and the answer, in one session: an early version did
+	// not end the audit, and pergent sent no follow-up.
+	if u := env.Usage; u.Source != "stats" || u.Sessions != 1 || u.Steps != 4 {
+		t.Errorf("usage %+v, want the stats of 1 session with 4 steps", u)
+	}
+}

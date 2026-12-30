@@ -39,6 +39,7 @@ stdout carries only the envelope, and only with `--result -`. All logs go to std
 | `--max-subagent-turns` | Each sub-agent's step limit, 5 to 300. Default: the manifest's `steps.subagent`. |
 | `--timeout` | 10m to 6h, default 3h. The download counts against it. Give the Job a deadline of at least `--timeout` + 3 minutes. |
 | `--result` / `--result-url` | As in `pergent agent`: a file (or `-` for stdout), or a URL that gets a POST with `PERGENT_RESULT_TOKEN` as the bearer token. At least one is required. A `--result` file inside `--repo-path` is refused. |
+| `PERGENT_SCAN_UPDATE_URL` | Optional, and there is no flag for it. A URL that gets the findings while the scan still runs, as a POST with `PERGENT_RESULT_TOKEN` as the bearer token. Without that token it is a usage error (exit 2). Empty means off. See [Early updates](#early-updates). |
 | `OPENCODE_PROVIDER`, `OPENCODE_MODEL` | Required. `OPENCODE_API_KEY`, `OPENCODE_BASE_URL` and `OPENCODE_NPM` work as for a review. |
 | `PERGENT_TOKEN_BUDGET` | Optional positive whole number. See [Usage and the token budget](#usage-and-the-token-budget). Empty means no budget. `0`, a negative number or text is a usage error. |
 | `PERGENT_SCAN_KEEP_PROXY` | `true` keeps `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (both cases) and `NODE_USE_ENV_PROXY` in opencode's environment. Any other value drops them. |
@@ -61,7 +62,7 @@ The sub-agents `general` and `explore` get the same block as the main agent, the
 
 Each sub-agent's step limit is opencode's own: opencode stops the sub-agent, and pergent can't see that it did. pergent only sees the main agent's step limit (`step limit reached`).
 
-**The network is the real guard.** A model with a shell can read what the process can read, also outside the folder: `/proc/<pid>/environ` holds opencode's environment, with the model key in it. The permissions above keep the model's tools on task; they do not keep a secret from it. Run the Job with a network policy that lets it reach only the model's endpoint and pergent.sh. pergent removes `PERGENT_RESULT_TOKEN`, `GITHUB_TOKEN` and `GITLAB_TOKEN` from opencode's environment, and the proxy variables unless `PERGENT_SCAN_KEEP_PROXY=true`.
+**The network is the real guard.** A model with a shell can read what the process can read, also outside the folder: `/proc/<pid>/environ` holds opencode's environment, with the model key in it. The permissions above keep the model's tools on task; they do not keep a secret from it. Run the Job with a network policy that lets it reach only the model's endpoint and pergent.sh. pergent removes `PERGENT_RESULT_TOKEN`, `PERGENT_SCAN_UPDATE_URL`, `GITHUB_TOKEN` and `GITLAB_TOKEN` from opencode's environment, and the proxy variables unless `PERGENT_SCAN_KEEP_PROXY=true`.
 
 ## How the source arrives
 
@@ -196,11 +197,13 @@ Decided in this order. The texts are exact.
 | Another failure before opencode ran | `failed` | `the scan could not start: <cause>` |
 | The SARIF pergent built fails the SARIF schema | `failed` | `the SARIF did not pass the schema check` |
 | A stop: budget, step limit, time limit, signal | `partial` | `token budget reached`, `step limit reached`, `time limit reached` or `cancelled` |
+| The scan has not ended. Only an [early update](#early-updates) has this. | `partial` | `the scan is still running` |
 | opencode stopped because replies were cut at the max output, `findings.json` valid | `partial` | `the model's replies were cut at the max output: set Max output on the model entry` |
 | opencode stopped because replies were cut at the max output, `findings.json` missing or bad | `failed` | the same |
 | opencode failed on its own, `findings.json` valid | `partial` | `the model run failed: <kind>` |
 | opencode failed on its own, `findings.json` missing or bad | `failed` | the same |
 | The run completed, `findings.json` missing (also after the follow-up) or bad | `failed` | `findings.json is missing` or `findings.json did not pass the skill's schema check` |
+| `findings.json` is missing or bad at the end, but pergent read a valid version of it for an [early update](#early-updates) | `partial`, also when a row above says `failed` | The reason from the row above, then `the findings are from an earlier update` |
 | The run completed, `run_status` is not `complete` | `partial` | `the skill did not mark the run complete`, plus `: <incomplete_reason>` when it matches `^[a-z0-9_]{1,64}$` |
 | The SARIF was cut to fit (bytes or count) | `partial` | `the SARIF was cut to fit the size limit` |
 | `findings.json` was written only after the [follow-up](#when-findingsjson-is-missing) | `partial` | `the report was written only after a follow-up message` |
@@ -208,7 +211,9 @@ Decided in this order. The texts are exact.
 
 The causes of a scan that could not start: `the inputs are not valid` (a usage error), `the skill is not usable` (the manifest, the entry file or the report schema), `the checkout is not usable`, `the checkout could not be cleaned` (an instruction or denied file could not be deleted), `opencode is not usable` (the version check), `the work folder could not be made` and `the opencode config could not be made`. The log line before the envelope has the detail.
 
-A `partial` with no valid `findings.json` has no results, but `coverage` and `state` still hold what exists. A failed or partial scan is never `complete`.
+With [early updates](#early-updates) on, pergent keeps the last valid version of `findings.json` that it read. When the file is missing or bad at the end, pergent uses the findings, coverage and state files of that version. This also holds after a stop or a failure of opencode, and when the server did not take the update. For example, the reason is then `findings.json did not pass the skill's schema check; the findings are from an earlier update`.
+
+A `partial` with no valid `findings.json`, now or earlier, has no results, but `coverage` and `state` still hold what exists. A failed or partial scan is never `complete`.
 
 ## When findings.json is missing
 
@@ -227,6 +232,8 @@ pergent sends it only when all of these are true:
 | The skill's format is `cloudflare-findings`. | The message names `report-schema.json`. |
 | pergent knows the session, the token budget is not reached, and at least 1 minute of `--timeout` is left. | |
 
+A model that wrote an early `findings.json` and then stops gets no follow-up, because the file is there. The scan is `partial`, `the skill did not mark the run complete`.
+
 The follow-up gets the time left of `--timeout`, and the steps left: the step limit less the steps used, at least 20, never more than the step limit. There is never a second follow-up. The log shows `scan: findings.json is missing after step N; asking the model once more`, and `scan: findings.json written after the follow-up` when the file is there after it.
 
 A report written after the follow-up is never `complete`, even when the skill marked the run complete. The model may have lost track of what it found, so an empty list then is not a clean scan. Its findings are kept, the status is `partial`, and the reason adds `the report was written only after a follow-up message`. When the follow-up does not end on its own:
@@ -238,6 +245,31 @@ A report written after the follow-up is never `complete`, even when the skill ma
 | Fails or times out, and `findings.json` is still missing | `failed`, `findings.json is missing`, as without a follow-up |
 
 `usage` counts both runs. The `opencode stats` read after the run covers both, since they share the data folder. The main session's count adds both runs, and so does the token budget.
+
+## Early updates
+
+A scan can take hours. With `PERGENT_SCAN_UPDATE_URL` set, pergent sends the findings while opencode still runs.
+
+**The model decides when.** The task line tells it that it may write `findings.json` before the audit is done, and update it as often as it wants. pergent never asks for an early version.
+
+**pergent checks every 30 seconds.** It reads `findings.json` with the same rules as at the end, and sends each new valid version once. When the model writes 2 versions between 2 checks, only the last one is sent. A version that is not valid yet is not sent, and the log says so once. Two checks never run at the same time. The checks go on during a [follow-up](#when-findingsjson-is-missing).
+
+An update is one POST with a limit of 30 seconds. It has no retry of its own. The answer decides what happens next:
+
+| Answer | What pergent does |
+|---|---|
+| 2xx | This version is sent. |
+| 401, 404, 405, 409 | It sends no more updates in this scan. |
+| 413, 422 | It skips this version, and sends the next one. |
+| Any other answer, or none | It tries again at the next check. |
+
+An update is the same [envelope](#the-envelope) as the final result, with the same redaction and size limits. Its `status` is `partial` and its `reason` is `the scan is still running`. It holds the findings, the coverage, the state files and the tokens used so far. With `--compaction` on, `compaction` is `{"count": 0, "unread": true}`, because pergent reads the session only at the end.
+
+An update never changes the exit code or how the final result is delivered. When opencode ends, pergent stops an update that is under way, so the final result does not wait for it.
+
+**Only a `cloudflare-findings` skill sends updates.** Such a skill marks its run complete in `run-metadata.json`, so an early file alone never makes a scan `complete`. A `sarif` skill has no such mark, and pergent takes any valid file as a complete run. An early file could then make a scan that stopped too soon look complete.
+
+When the variable is empty, pergent reads no findings during the scan, and a broken `findings.json` at the end fails the scan as before.
 
 ## SARIF results
 
